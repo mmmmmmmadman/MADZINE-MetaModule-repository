@@ -37,8 +37,8 @@ void generateTWNCLightEuclideanRhythm(bool pattern[], int length, int fill, int 
         bool temp[32];
         for (int i = 0; i < length; ++i) temp[i] = pattern[i];
         for (int i = 0; i < length; ++i) {
-            int newIndex = (i + shift) % length;
-            pattern[newIndex] = temp[i];
+            int oldIndex = (i + shift) % length;
+            pattern[i] = temp[oldIndex];
         }
     }
 }
@@ -153,6 +153,12 @@ struct TWNCLight : Module {
     float globalClockSeconds = 0.5f;
     float secondsSinceLastClock = -1.0f;
     int globalClockCount = 0;
+
+    // Hats delay state（原為 process() 內的 static，多個實例會互相干擾）
+    int hatsDelayCounter = 0;
+    bool hatsDelayActive = false;
+    bool hatsStarted = false;
+    int lastVcaShift = -1;
 
     struct QuarterNoteClock {
         int currentStep = 0;
@@ -344,6 +350,10 @@ struct TWNCLight : Module {
         }
         quarterClock.reset();
         mainVCA.reset();
+        hatsDelayCounter = 0;
+        hatsDelayActive = false;
+        hatsStarted = false;
+        lastVcaShift = -1;
     }
 
 
@@ -387,10 +397,6 @@ struct TWNCLight : Module {
         bool vcaTriggered = quarterClock.processStep(globalClockTriggered, globalLength, vcaShift);
         float vcaTrigger = quarterClock.getTrigger(args.sampleTime);
 
-        static int hatsDelayCounter = 0;
-        static bool hatsDelayActive = false;
-        static bool hatsStarted = false;
-        static int lastVcaShift = -1;
 
         int currentHatsShift = (int)std::round(params[TRACK2_SHIFT_PARAM].getValue());
 

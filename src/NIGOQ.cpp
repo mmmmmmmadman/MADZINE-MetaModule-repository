@@ -1,6 +1,216 @@
 #include "plugin.hpp"
-#include "ChowDSP.hpp"
+#include <algorithm>
 #include <cmath>
+#include <tuple>
+
+namespace {
+static constexpr float PI_F = 3.14159265358979f;
+
+// Surge sst-filters HalfRateFilter（GPL-3.0-or-later，VCV 版使用 M=6、steep）的純量 2:1 降頻版本。
+// 係數與運算順序相同；原版是 x86 SIMD，這裡只算降頻會用到的取樣，輸出增益為 1。
+struct HalfRateDown2 {
+    static constexpr int M = 6;
+    const float a[M] = {0.036681502163648017f, 0.2746317593794541f, 0.56109896978791948f,
+                        0.769741833862266f, 0.8922608180038789f, 0.962094548378084f};
+    const float b[M] = {0.13654762463195771f, 0.42313861743656667f, 0.6775400499741616f,
+                        0.839889624849638f, 0.9315419599631839f, 0.9878163707328971f};
+    float ax[M] = {}, ay[M] = {}, bx[M] = {}, by[M] = {};
+
+    void reset() {
+        for (int i = 0; i < M; i++) ax[i] = ay[i] = bx[i] = by[i] = 0.0f;
+    }
+
+    static float cascade(float in, const float* c, float* x, float* y) {
+        for (int j = 0; j < M; j++) {
+            float out = x[j] + (in - y[j]) * c[j];
+            x[j] = in;
+            y[j] = out;
+            in = out;
+        }
+        return in;
+    }
+
+    void process(float* buffer, int n) {
+        for (int k = 0; k < n; k += 2) {
+            float even = cascade(buffer[k], b, bx, by);
+            float odd = cascade(buffer[k + 1], a, ax, ay);
+            buffer[k >> 1] = (even + odd) * 0.5f;
+        }
+    }
+};
+
+struct WaveShapeParamQuantity : ParamQuantity {
+    std::string getDisplayValueString() override {
+        float value = getValue();
+        if (value <= 0.1f) {
+            return "Sine";
+        } else if (value <= 0.2f) {
+            return "Sine to Triangle";
+        } else if (value <= 0.3f) {
+            return "Triangle";
+        } else if (value <= 0.4f) {
+            return "Triangle to Saw";
+        } else if (value <= 0.5f) {
+            return "Saw";
+        } else if (value <= 0.6f) {
+            return "Saw to Pulse";
+        } else {
+            // Pulse width from 98% to 1%
+            float pw = 0.98f - (value - 0.6f) * 2.425f; // Maps 0.6-1.0 to 0.98-0.01
+            return string::f("Pulse (PW: %.0f%%)", pw * 100.f);
+        }
+    }
+};
+
+// Custom Parameter Quantities for frequency display
+struct ModFreqParamQuantity : ParamQuantity {
+    float getDisplayValue() override {
+        float value = getValue();
+        const float kModFreqKnobMin = 0.001f;
+        const float kModFreqKnobMax = 6000.0f;
+
+        // Exponential mapping: knob 0 = min freq, knob 1 = max freq
+        float freq = kModFreqKnobMin * std::pow(kModFreqKnobMax / kModFreqKnobMin, value);
+        return freq;
+    }
+
+    void setDisplayValue(float displayValue) override {
+        // Convert frequency back to knob position
+        const float kModFreqKnobMin = 0.001f;
+        const float kModFreqKnobMax = 6000.0f;
+
+        // Clamp to valid range
+        displayValue = clamp(displayValue, kModFreqKnobMin, kModFreqKnobMax);
+
+        // Reverse the exponential mapping
+        float value = std::log(displayValue / kModFreqKnobMin) / std::log(kModFreqKnobMax / kModFreqKnobMin);
+        setValue(value);
+    }
+
+    std::string getDisplayValueString() override {
+        float freq = getDisplayValue();
+        if (freq < 1.f) {
+            return string::f("%.3f Hz", freq);
+        } else if (freq < 10.f) {
+            return string::f("%.2f Hz", freq);
+        } else if (freq < 100.f) {
+            return string::f("%.1f Hz", freq);
+        } else if (freq < 1000.f) {
+            return string::f("%.0f Hz", freq);
+        } else {
+            return string::f("%.2f kHz", freq / 1000.f);
+        }
+    }
+
+    std::string getUnit() override {
+        return "";
+    }
+};
+
+struct DecayParamQuantity : ParamQuantity {
+    std::string getDisplayValueString() override {
+        float value = getValue();
+        float decayTime;
+
+        if (value >= 1.f) {
+            // Maximum = drone mode
+            return "Drone";
+        } else if (value <= 0.5f) {
+            // First 50%: 0-0.3 seconds
+            decayTime = value * 0.6f;
+        } else {
+            // Last 50%: 0.3-3 seconds
+            decayTime = 0.3f + (value - 0.5f) * 5.4f;
+        }
+
+        if (decayTime < 1.f) {
+            return string::f("%.2f s", decayTime);
+        } else {
+            return string::f("%.1f s", decayTime);
+        }
+    }
+};
+
+struct FinalFreqParamQuantity : ParamQuantity {
+    float getDisplayValue() override {
+        float value = getValue();
+        const float kFinalFreqKnobMin = 20.0f;
+        const float kFinalFreqKnobMax = 8000.0f;
+
+        // Exponential mapping: knob 0 = min freq, knob 1 = max freq
+        float freq = kFinalFreqKnobMin * std::pow(kFinalFreqKnobMax / kFinalFreqKnobMin, value);
+        return freq;
+    }
+
+    void setDisplayValue(float displayValue) override {
+        // Convert frequency back to knob position
+        const float kFinalFreqKnobMin = 20.0f;
+        const float kFinalFreqKnobMax = 8000.0f;
+
+        // Clamp to valid range
+        displayValue = clamp(displayValue, kFinalFreqKnobMin, kFinalFreqKnobMax);
+
+        // Reverse the exponential mapping
+        float value = std::log(displayValue / kFinalFreqKnobMin) / std::log(kFinalFreqKnobMax / kFinalFreqKnobMin);
+        setValue(value);
+    }
+
+    std::string getDisplayValueString() override {
+        float freq = getDisplayValue();
+        if (freq < 100.f) {
+            return string::f("%.1f Hz", freq);
+        } else if (freq < 1000.f) {
+            return string::f("%.0f Hz", freq);
+        } else {
+            return string::f("%.2f kHz", freq / 1000.f);
+        }
+    }
+
+    std::string getUnit() override {
+        return "";
+    }
+};
+
+struct LpfCutoffParamQuantity : ParamQuantity {
+    float getDisplayValue() override {
+        float value = getValue();
+        const float kLpfCutoffMin = 10.0f;
+        const float kLpfCutoffMax = 20000.0f;
+
+        // Exponential mapping: knob 0 = min freq, knob 1 = max freq
+        float freq = kLpfCutoffMin * std::pow(kLpfCutoffMax / kLpfCutoffMin, value);
+        return freq;
+    }
+
+    void setDisplayValue(float displayValue) override {
+        // Convert frequency back to knob position
+        const float kLpfCutoffMin = 10.0f;
+        const float kLpfCutoffMax = 20000.0f;
+
+        // Clamp to valid range
+        displayValue = clamp(displayValue, kLpfCutoffMin, kLpfCutoffMax);
+
+        // Reverse the exponential mapping
+        float value = std::log(displayValue / kLpfCutoffMin) / std::log(kLpfCutoffMax / kLpfCutoffMin);
+        setValue(value);
+    }
+
+    std::string getDisplayValueString() override {
+        float freq = getDisplayValue();
+        if (freq < 100.f) {
+            return string::f("%.1f Hz", freq);
+        } else if (freq < 1000.f) {
+            return string::f("%.0f Hz", freq);
+        } else {
+            return string::f("%.2f kHz", freq / 1000.f);
+        }
+    }
+
+    std::string getUnit() override {
+        return "";
+    }
+};
+} // namespace
 
 struct NIGOQ : Module {
     enum ParamIds {
@@ -23,9 +233,9 @@ struct NIGOQ : Module {
         SYNC_MODE,
         SCOPE_TIME,
         TRIG_PARAM,
-        ATTACK_TIME,
         NUM_PARAMS
     };
+
     enum InputIds {
         TRIG_IN,
         MOD_WAVE_CV,
@@ -43,24 +253,26 @@ struct NIGOQ : Module {
         FINAL_1VOCT,
         NUM_INPUTS
     };
+
     enum OutputIds {
         MOD_SIGNAL_OUT,
         FINAL_SINE_OUT,
         FINAL_FINAL_OUT,
         NUM_OUTPUTS
     };
+
     enum LightIds {
         TRIG_LIGHT,
         NUM_LIGHTS
     };
 
-    // Scope display (like Observer)
+    // Scope display (exactly like Observer)
     struct ScopePoint {
         float min = INFINITY;
         float max = -INFINITY;
     };
 
-    static constexpr int SCOPE_BUFFER_SIZE = 256;
+    static constexpr int SCOPE_BUFFER_SIZE = 256; // Same as Observer
     ScopePoint finalBuffer[SCOPE_BUFFER_SIZE];
     ScopePoint modBuffer[SCOPE_BUFFER_SIZE];
     ScopePoint currentFinal;
@@ -68,14 +280,17 @@ struct NIGOQ : Module {
     int bufferIndex = 0;
     int frameIndex = 0;
 
-    dsp::SchmittTrigger scopeTriggers[16];
 
-    // Core oscillator state
+    // Panel theme
+
+    // CV display modulation values
+
+    // Oscillators
     float modPhase = 0.f;
     float finalPhase = 0.f;
-    float prevFinalPhase = 0.f;  // For sync detection
+    float prevFinalPhase = 0.f;  // For sync detection (FINAL syncs MOD)
 
-    // AD Envelope implementation
+    // AD Envelope implementation from AD Generator
     enum EnvelopePhase {
         ENV_IDLE,
         ENV_ATTACK,
@@ -95,7 +310,7 @@ struct NIGOQ : Module {
             trigger.reset();
         }
 
-        // Apply curve function
+        // Apply curve function from AD Generator
         float applyCurve(float x, float curvature) {
             x = clamp(x, 0.0f, 1.0f);
 
@@ -115,6 +330,7 @@ struct NIGOQ : Module {
         }
 
         float process(float sampleTime, float triggerVoltage, float attackTime, float decayTime, float curveParam = 0.5f) {
+
             // Trigger detection with retrigger capability
             if (trigger.process(triggerVoltage)) {
                 phase = ENV_ATTACK;
@@ -134,13 +350,14 @@ struct NIGOQ : Module {
                         output = 1.0f;
                     } else {
                         float t = phaseTime / attackTime;
-                        output = applyCurve(t, curveParam);
+                        output = applyCurve(t, curveParam);  // Apply curve to attack
                     }
                     break;
 
                 case ENV_DECAY:
                     phaseTime += sampleTime;
                     if (decayTime <= 0.0f) {
+                        // Instant decay
                         output = 0.0f;
                         phase = ENV_IDLE;
                         phaseTime = 0.0f;
@@ -150,7 +367,7 @@ struct NIGOQ : Module {
                         phaseTime = 0.0f;
                     } else {
                         float t = phaseTime / decayTime;
-                        output = 1.0f - applyCurve(t, curveParam);
+                        output = 1.0f - applyCurve(t, curveParam);  // Apply curve to decay
                     }
                     break;
             }
@@ -162,12 +379,49 @@ struct NIGOQ : Module {
     ADEnvelope modEnvelope;
     ADEnvelope finalEnvelope;
 
-    float attackTime = 0.01f;  // 10ms attack
+    // Attack time setting (in seconds)
+    float attackTime = 0.01f;  // Default 10ms for punchy bass
 
-    // DC blocking for rectifier function
+    // Oversampling using Surge XT HalfRateFilter (block-based processing)
+    static constexpr int BLOCK_SIZE = 8;  // Process 8 samples at a time
+    int oversampleRate = 2;  // 1=no OS, 2=2x, 4=4x, 8=8x
+
+    // 三路輸出各一組降頻濾波器
+    HalfRateDown2 downFilter1;  // MOD
+    HalfRateDown2 downFilter2;  // FINAL
+    HalfRateDown2 downFilter3;  // SINE
+
+    // Oversample buffers (2x)
+    static constexpr int MAX_BLOCK_SIZE_OS = BLOCK_SIZE * 2;
+    float modOutputBuffer[MAX_BLOCK_SIZE_OS] = {};      // MOD output buffer (oversampled)
+    float finalOutputBuffer[MAX_BLOCK_SIZE_OS] = {};    // FINAL output buffer (oversampled)
+    float finalSineBuffer[MAX_BLOCK_SIZE_OS] = {};      // Clean sine buffer (oversampled)
+    float modOutputDownsampled[BLOCK_SIZE] = {};        // Downsampled MOD output
+    float finalOutputDownsampled[BLOCK_SIZE] = {};      // Downsampled FINAL output
+    float finalSineDownsampled[BLOCK_SIZE] = {};        // Downsampled sine output
+    int processPosition = BLOCK_SIZE + 1;          // Like Surge: trigger first process
+
+    // Scope trigger detection (like Observer)
+    dsp::SchmittTrigger scopeTriggers[16];
+
+    // DC blocking for Order function
     float orderDCBlock = 0.0f;
+    float orderDCBlock2 = 0.0f;
 
-    // Simple one-pole lowpass filter
+    // Smooth randomization variables
+    float randomizeGlideTime = 1.0f;  // Default 1 second glide time
+    float randomAmount = 1.0f;  // Default full range randomization (1.0 = 100%)
+    bool smoothRandomizeActive = false;
+    float smoothRandomizeTimer = 0.0f;
+    static constexpr int PARAMS_LEN = NUM_PARAMS;
+    float paramSourceValues[NUM_PARAMS] = {};
+    float paramTargetValues[NUM_PARAMS] = {};
+
+    // Random exclusion settings
+    bool excludeFinalFreqFromRandom = true;  // Default: exclude final freq from randomization
+    bool excludeDecayFromRandom = false;     // Default: include decay in randomization
+
+    // Simple one-pole lowpass filter (more musical than Butterworth)
     struct SimpleLP {
         float z1 = 0.0f;
         float cutoff = 1.0f;
@@ -177,14 +431,25 @@ struct NIGOQ : Module {
             sampleRate = sr;
         }
 
+        float lastCutoffFreq = -1.0f;
+        float lastSampleRate = -1.0f;
+
         void setCutoff(float cutoffFreq) {
+            if (cutoffFreq == lastCutoffFreq && sampleRate == lastSampleRate) return;
+            lastCutoffFreq = cutoffFreq;
+            lastSampleRate = sampleRate;
+
+            // One-pole lowpass coefficient
             float fc = cutoffFreq / sampleRate;
             fc = clamp(fc, 0.0001f, 0.4999f);
-            float wc = std::tan(M_PI * fc);
+
+            // Warped cutoff for more accurate frequency response
+            float wc = std::tan(PI_F * fc);
             cutoff = wc / (1.0f + wc);
         }
 
         float process(float input) {
+            // One-pole lowpass: y = x * cutoff + y * (1 - cutoff)
             z1 = input * cutoff + z1 * (1.0f - cutoff);
             return z1;
         }
@@ -194,7 +459,7 @@ struct NIGOQ : Module {
         }
     };
 
-    // Two-pole lowpass filter (12dB/oct)
+    // Cascade two one-pole filters for 12dB/oct slope
     struct TwoPoleLP {
         SimpleLP lp1, lp2;
         float resonance = 0.0f;
@@ -210,6 +475,7 @@ struct NIGOQ : Module {
         }
 
         float process(float input) {
+            // Add resonance feedback
             float feedback = lp2.z1 * resonance * 0.4f;
             float stage1 = lp1.process(input - feedback);
             float output = lp2.process(stage1);
@@ -224,7 +490,7 @@ struct NIGOQ : Module {
 
     TwoPoleLP lpFilter;
 
-    // Parameter smoothing
+    // Parameter smoothing to prevent zipper noise
     struct SmoothedParam {
         float value = 0.f;
         float target = 0.f;
@@ -234,6 +500,7 @@ struct NIGOQ : Module {
         }
 
         float process() {
+            // Exponential smoothing with ~5ms time constant at 44.1kHz
             const float alpha = 0.995f;
             value = value * alpha + target * (1.f - alpha);
             return value;
@@ -245,6 +512,7 @@ struct NIGOQ : Module {
         }
     };
 
+    // Smoothed parameter values
     SmoothedParam smoothedModFreq;
     SmoothedParam smoothedFinalFreq;
     SmoothedParam smoothedLpfCutoff;
@@ -256,65 +524,78 @@ struct NIGOQ : Module {
     SmoothedParam smoothedSymAmt;
     SmoothedParam smoothedBass;
 
-    // Oversampling (ChowDSP, like ChoppingKinky)
-    chowdsp::VariableOversampling<6> oversampler;  // 12th order Butterworth
-    int oversamplingIndex = 2;  // default 4x oversampling (2^2 = 4)
-
     // Wavefolding function with smooth, rounded folds
     float wavefold(float input, float amount) {
+        // amount: 0 = no folding, 1 = max folding
         if (amount <= 0.0f) return input;
 
+        // Progressive gain for more folds (up to 12x)
         float gain = 1.0f + amount * 11.0f;
         float amplified = input * gain;
 
-        float folded = std::cos(amplified * M_PI * 0.25f);
+        // Use cosine instead of sine for rounder peaks
+        float folded = std::cos(amplified * PI_F * 0.25f);
 
+        // Add harmonics with smoother blending
         if (amount > 0.35f) {
-            float fold2 = std::cos(amplified * M_PI * 0.5f);
+            float fold2 = std::cos(amplified * PI_F * 0.5f);
             float blend = (amount - 0.35f) / 0.65f;
-            blend = blend * blend;
+            blend = blend * blend; // Square for smoother transition
             folded = folded * (1.0f - blend * 0.3f) + fold2 * blend * 0.3f;
         }
 
         if (amount > 0.6f) {
-            float fold3 = std::cos(amplified * M_PI * 0.75f);
+            float fold3 = std::cos(amplified * PI_F * 0.75f);
             float blend = (amount - 0.6f) / 0.4f;
-            blend = blend * blend;
+            blend = blend * blend; // Square for smoother transition
             folded = folded * (1.0f - blend * 0.2f) + fold3 * blend * 0.2f;
         }
 
         if (amount > 0.8f) {
-            float fold4 = std::cos(amplified * M_PI);
+            float fold4 = std::cos(amplified * PI_F);
             float blend = (amount - 0.8f) / 0.2f;
-            blend = blend * blend;
+            blend = blend * blend; // Square for smoother transition
             folded = folded * (1.0f - blend * 0.1f) + fold4 * blend * 0.1f;
         }
 
+        // Double tanh for extra smoothness
         float output = std::tanh(folded);
         output = std::tanh(output * 1.5f);
 
-        float wetness = amount * amount;
+        // Smooth crossfade
+        float wetness = amount * amount; // Square for smoother response
         return input * (1.0f - wetness * 0.8f) + output * (wetness * 0.8f + 0.2f);
     }
 
-    // Asymmetric rectifier function
+    // Symmetry function - unipolar, creates positive asymmetry only
     float asymmetricRectifier(float input, float amount) {
+        // amount: 0 = no rectification (original signal)
+        //         0.5 = half rectification (negative values reduced by 50%)
+        //         1.0 = full half-wave rectification (negative values become 0)
+
         float output = input;
 
         if (input < 0.0f) {
+            // For negative values, apply progressive attenuation
+            // At amount=0: no change
+            // At amount=0.5: multiply by 0.5
+            // At amount=1.0: multiply by 0 (full rectification)
             output = input * (1.0f - amount);
         }
+        // Positive values pass through unchanged
 
-        // DC blocking
-        float dcBlockCutoff = 0.995f - amount * 0.01f;
+        // DC blocking for asymmetric waveforms
+        // More aggressive DC blocking as rectification increases
+        float dcBlockCutoff = 0.995f - amount * 0.01f; // Faster response for more rectification
         orderDCBlock = orderDCBlock * dcBlockCutoff + output * (1.0f - dcBlockCutoff);
         output = output - orderDCBlock;
 
-        // Normalize output level
-        float compensation = 1.0f + amount * 0.5f;
+        // Normalize output level to compensate for energy loss
+        // As we remove negative parts, boost the signal to maintain perceived loudness
+        float compensation = 1.0f + amount * 0.5f; // Up to 1.5x boost at full rectification
         output *= compensation;
 
-        // Soft clipping
+        // Soft clipping to prevent excessive peaks
         output = std::tanh(output * 0.8f) * 1.25f;
 
         return output;
@@ -322,6 +603,7 @@ struct NIGOQ : Module {
 
     // PolyBLEP function for anti-aliasing
     float polyBLEP(float t, float dt) {
+        // t = phase position, dt = phase increment (frequency)
         if (t < dt) {
             t /= dt;
             return t + t - t * t - 1.0f;
@@ -333,35 +615,42 @@ struct NIGOQ : Module {
         return 0.0f;
     }
 
-    // Generate morphing waveforms with PolyBLEP anti-aliasing
+    // Helper function to generate morphing waveforms with PolyBLEP anti-aliasing
     float generateMorphingWave(float phase, float morphParam, float phaseInc = 0.01f) {
+        // morphParam:
+        // 0.0-0.2 = sine to triangle
+        // 0.2-0.4 = triangle to saw
+        // 0.4-0.6 = saw to pulse (98%)
+        // 0.6-1.0 = pulse with variable width (98% to 1%)
+        // Returns bipolar signal (-1 to 1)
+
         float output = 0.f;
 
         if (morphParam <= 0.2f) {
             // Morph between sine and triangle
-            float blend = morphParam * 5.f;
-            float sine = std::sin(2.f * M_PI * phase);
+            float blend = morphParam * 5.f; // 0 to 1
+            float sine = std::sin(2.f * PI_F * phase);
             float triangle = 2.f * std::abs(2.f * (phase - std::floor(phase + 0.5f))) - 1.f;
             output = sine * (1.f - blend) + triangle * blend;
         }
         else if (morphParam <= 0.4f) {
-            // Morph between triangle and saw
-            float blend = (morphParam - 0.2f) * 5.f;
+            // Morph between triangle and saw (with PolyBLEP)
+            float blend = (morphParam - 0.2f) * 5.f; // 0 to 1
             float triangle = 2.f * std::abs(2.f * (phase - std::floor(phase + 0.5f))) - 1.f;
 
-            // Band-limited saw with PolyBLEP
-            float saw = 1.f - 2.f * phase;
-            saw += polyBLEP(phase, phaseInc);
+            // Band-limited saw with PolyBLEP (falling/ramp-down)
+            float saw = 1.f - 2.f * phase;  // Reversed: starts at +1, falls to -1
+            saw += polyBLEP(phase, phaseInc);  // Add instead of subtract for falling saw
 
             output = triangle * (1.f - blend) + saw * blend;
         }
         else if (morphParam <= 0.6f) {
-            // Morph between saw and pulse
-            float blend = (morphParam - 0.4f) * 5.f;
+            // Morph between saw and pulse (with PolyBLEP)
+            float blend = (morphParam - 0.4f) * 5.f; // 0 to 1
 
-            // Band-limited saw
-            float saw = 1.f - 2.f * phase;
-            saw += polyBLEP(phase, phaseInc);
+            // Band-limited saw (falling/ramp-down)
+            float saw = 1.f - 2.f * phase;  // Reversed: starts at +1, falls to -1
+            saw += polyBLEP(phase, phaseInc);  // Add instead of subtract for falling saw
 
             // Band-limited pulse (98% duty)
             float pulseWidth = 0.98f;
@@ -372,9 +661,9 @@ struct NIGOQ : Module {
             output = saw * (1.f - blend) + pulse * blend;
         }
         else {
-            // Variable pulse width
-            float pwParam = (morphParam - 0.6f) / 0.4f;
-            float pulseWidth = 0.98f - pwParam * 0.97f;
+            // Variable pulse width with PolyBLEP anti-aliasing
+            float pwParam = (morphParam - 0.6f) / 0.4f; // 0 to 1
+            float pulseWidth = 0.98f - pwParam * 0.97f; // 98% down to 1%
 
             // Band-limited pulse
             float pulse = phase < pulseWidth ? 1.f : -1.f;
@@ -390,36 +679,44 @@ struct NIGOQ : Module {
     NIGOQ() {
         config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
 
-        // Configure parameters with exponential display
-        // MOD_FREQ: 0.001 Hz to 6000 Hz (6 kHz)
-        configParam(MOD_FREQ, 0.f, 1.f, 0.25f, "Modulation Frequency", " Hz", std::pow(6000.0f / 0.001f, 1.f), 0.001f);
-        // FINAL_FREQ: 20 Hz to 8000 Hz (8 kHz)
-        configParam(FINAL_FREQ, 0.f, 1.f, 0.3f, "Final Frequency", " Hz", std::pow(8000.0f / 20.0f, 1.f), 20.0f);
-        // LPF_CUTOFF: 10 Hz to 20000 Hz (20 kHz)
-        configParam(LPF_CUTOFF, 0.f, 1.f, 0.7504f, "LPF Cutoff", " Hz", std::pow(20000.0f / 10.0f, 1.f), 10.0f);
-        configParam(ORDER, 0.f, 1.f, 0.15f, "Rectify Amount", "%", 0.f, 100.f);
-        configParam(HARMONICS, 0.f, 1.f, 0.25f, "Wavefolding", "%", 0.f, 100.f);
-        configParam(MOD_WAVE, 0.f, 1.f, 0.15f, "Modulation Wave Shape");
-        configParam(FM_AMT_ATTEN, 0.f, 1.f, 0.7f, "FM CV Attenuator", "%", 0.f, 100.f);
-        configParam(FOLD_AMT_ATTEN, 0.f, 1.f, 0.7f, "TM CV Attenuator", "%", 0.f, 100.f);
-        configParam(AM_AMT_ATTEN, 0.f, 1.f, 0.7f, "RECT CV Attenuator", "%", 0.f, 100.f);
+        // Configure parameters with Bass preset as default
+        // Bass preset: Rich low-end with controlled harmonics
+        configParam<ModFreqParamQuantity>(MOD_FREQ, 0.f, 1.f, 0.25f, "Modulation Frequency");  // ~8Hz for subtle movement
+        configParam<FinalFreqParamQuantity>(FINAL_FREQ, 0.f, 1.f, 0.3f, "Final Frequency");  // ~110Hz (A2 bass range)
+        configParam<LpfCutoffParamQuantity>(LPF_CUTOFF, 0.f, 1.f, 0.7504f, "LPF Cutoff");  // 3kHz default
+        configParam(ORDER, 0.f, 1.f, 0.15f, "Rectify Amount", "%", 0.f, 100.f);  // Asymmetric rectification
+        configParam(HARMONICS, 0.f, 1.f, 0.25f, "Wavefolding", "%", 0.f, 100.f);  // Moderate fold for harmonics
+        configParam<WaveShapeParamQuantity>(MOD_WAVE, 0.f, 1.f, 0.15f, "Modulation Wave Shape");  // Between sine and triangle
+        configParam(FM_AMT_ATTEN, 0.f, 1.f, 0.7f, "FM CV Attenuator", "%", 0.f, 100.f);  // Moderate CV response
+        configParam(FOLD_AMT_ATTEN, 0.f, 1.f, 0.7f, "TM CV Attenuator", "%", 0.f, 100.f);  // Moderate CV response
+        configParam(AM_AMT_ATTEN, 0.f, 1.f, 0.7f, "RECT CV Attenuator", "%", 0.f, 100.f);  // Moderate CV response
         configParam(MOD_FM_ATTEN, 0.f, 1.f, 0.f, "Mod FM Attenuator", "%", 0.f, 100.f);
         configParam(FINAL_FM_ATTEN, 0.f, 1.f, 0.f, "Final FM Attenuator", "%", 0.f, 100.f);
-        configParam(DECAY, 0.f, 1.f, 0.73f, "Decay Time", " s");
-        configParam(BASS, 0.f, 1.f, 0.3f, "Bass/Sine Mix", "%", 0.f, 100.f);
-        configParam(FM_AMT, 0.f, 1.f, 0.05f, "Linear FM Index");
-        configParam(FOLD_AMT, 0.f, 1.f, 0.5f, "TM Amount", "%", 0.f, 100.f);
-        configParam(AM_AMT, 0.f, 1.f, 0.2f, "RECT Mod Amount", "%", 0.f, 100.f);
-        configParam(SYNC_MODE, 0.f, 2.f, 0.f, "Sync Mode");
-        // Scope time parameter (exactly like Observer)
+        configParam<DecayParamQuantity>(DECAY, 0.f, 1.f, 0.73f, "Decay Time");  // ~1.3s for sustained bass
+        configParam(BASS, 0.f, 1.f, 0.3f, "Bass/Sine Mix", "%", 0.f, 100.f);  // 30% sine for fundamental boost
+        configParam(FM_AMT, 0.f, 1.f, 0.05f, "Linear FM Index", "", 0.f, 4.f);  // Subtle FM for texture
+        configParam(FOLD_AMT, 0.f, 1.f, 0.5f, "TM Amount", "%", 0.f, 100.f);  // 50% timbre modulation for richer harmonics
+        configParam(AM_AMT, 0.f, 1.f, 0.2f, "RECT Mod Amount", "%", 0.f, 100.f);  // Rectify modulation for wave shaping
+        configSwitch(SYNC_MODE, 0.f, 2.f, 0.f, "Sync Mode", {"Off", "Soft", "Hard"});  // Sync off for bass
+        // Time parameter (exactly like Observer)
         const float maxTime = -std::log2(5e1f);
         const float minTime = -std::log2(5e-3f);
         const float defaultTime = -std::log2(5e-1f);
         configParam(SCOPE_TIME, maxTime, minTime, defaultTime, "Time", " ms/screen", 1 / 2.f, 1000);
-        configSwitch(TRIG_PARAM, 0.f, 1.f, 1.f, "Trigger", {"Enabled", "Disabled"});
-        // Attack time: 0.1ms - 100ms, default 10ms (logarithmic scale)
-        configParam(ATTACK_TIME, 0.f, 1.f, 0.5f, "Attack Time", " ms", std::pow(100.0f / 0.1f, 1.f), 0.1f);
 
+        // Trigger parameter (like Observer)
+        configSwitch(TRIG_PARAM, 0.f, 1.f, 1.f, "Trigger", {"Enabled", "Disabled"});
+        configLight(TRIG_LIGHT, "Trigger Light");
+
+        // onRandomize() does its own smooth glide randomization (amount + exclusions).
+        // Disable the SDK's instant per-param randomization so calling the base
+        // Module::onRandomize(e) does not jump params before the glide starts.
+        for (ParamQuantity* pq : paramQuantities) {
+            if (pq)
+                pq->randomizeEnabled = false;
+        }
+
+        // Configure inputs
         configInput(TRIG_IN, "Trigger");
         configInput(MOD_WAVE_CV, "Modulation Wave CV");
         configInput(MOD_EXT_IN, "External Modulation Input");
@@ -435,13 +732,15 @@ struct NIGOQ : Module {
         configInput(FINAL_FM_IN, "Final FM");
         configInput(FINAL_1VOCT, "Final 1V/Oct");
 
+        // Configure outputs
         configOutput(MOD_SIGNAL_OUT, "Modulation Signal");
         configOutput(FINAL_SINE_OUT, "Final Sine");
         configOutput(FINAL_FINAL_OUT, "Final Output");
 
-        configLight(TRIG_LIGHT, "Trigger");
+        // Initialize oversampling filters
+        setupOversamplingFilters();
 
-        // Initialize smoothed parameters
+        // Initialize smoothed parameters to default values
         smoothedModFreq.reset(params[MOD_FREQ].getValue());
         smoothedFinalFreq.reset(params[FINAL_FREQ].getValue());
         smoothedLpfCutoff.reset(params[LPF_CUTOFF].getValue());
@@ -452,43 +751,355 @@ struct NIGOQ : Module {
         smoothedFoldAmt.reset(params[FOLD_AMT].getValue());
         smoothedSymAmt.reset(params[AM_AMT].getValue());
         smoothedBass.reset(params[BASS].getValue());
+    }
 
-        lpFilter.setSampleRate(APP->engine->getSampleRate());
-        lpFilter.setCutoff(8000.0f);
+    void setupOversamplingFilters() {
+        // Reset all HalfRateFilters
+        downFilter1.reset();
+        downFilter2.reset();
+        downFilter3.reset();
+
+        // Initialize oversample buffers
+        processPosition = BLOCK_SIZE + 1;  // Trigger first process
+        for (int i = 0; i < MAX_BLOCK_SIZE_OS; i++) {
+            modOutputBuffer[i] = 0.0f;
+            finalOutputBuffer[i] = 0.0f;
+            finalSineBuffer[i] = 0.0f;
+        }
+        for (int i = 0; i < BLOCK_SIZE; i++) {
+            modOutputDownsampled[i] = 0.0f;
+            finalOutputDownsampled[i] = 0.0f;
+            finalSineDownsampled[i] = 0.0f;
+        }
+
+        // Setup lowpass filter at the INTERNAL processing rate.
+        // lpFilter.process() is called once per processSingleSample(), which runs at
+        // sampleRate * oversampleRate. Using the host rate here would make the realized
+        // cutoff oversampleRate times too high (brighter/harsher when 2x is enabled).
+        lpFilter.setSampleRate(APP->engine->getSampleRate() * oversampleRate);
+        lpFilter.setCutoff(8000.0f);  // Default cutoff at 8kHz
         lpFilter.reset();
-
-        // Initialize oversampler
-        oversampler.setOversamplingIndex(oversamplingIndex);
-        oversampler.reset(APP->engine->getSampleRate());
     }
 
     void onSampleRateChange() override {
-        lpFilter.setSampleRate(APP->engine->getSampleRate());
-        oversampler.reset(APP->engine->getSampleRate());
+        // Update oversampling filters (also refreshes lpFilter internal rate)
+        setupOversamplingFilters();
+    }
+
+    void onRandomize(const RandomizeEvent& e) override {
+        // Store current parameter values as source
+        for (int i = 0; i < PARAMS_LEN; i++) {
+            paramSourceValues[i] = params[i].getValue();
+        }
+
+        // Generate random target values (respecting exclusion settings)
+        for (int i = 0; i < PARAMS_LEN; i++) {
+            // Check if this parameter should be excluded from randomization
+            bool shouldExclude = false;
+            if (i == FINAL_FREQ && excludeFinalFreqFromRandom) {
+                shouldExclude = true;  // Skip FINAL_FREQ if setting is enabled
+            }
+            if (i == DECAY && excludeDecayFromRandom) {
+                shouldExclude = true;  // Skip DECAY if setting is enabled
+            }
+
+            if (!shouldExclude) {
+                ParamQuantity* pq = paramQuantities[i];
+                if (pq && pq->isBounded()) {
+                    float currentValue = paramSourceValues[i];
+                    float minValue = pq->getMinValue();
+                    float maxValue = pq->getMaxValue();
+                    float fullRange = maxValue - minValue;
+                    float randomRange = fullRange * randomAmount;
+
+                    // Center the random range around current value, but clamp to parameter bounds
+                    float rangeMin = clamp(currentValue - randomRange * 0.5f, minValue, maxValue);
+                    float rangeMax = clamp(currentValue + randomRange * 0.5f, minValue, maxValue);
+
+                    // If the clamped range is smaller than desired, expand it within bounds
+                    if (rangeMax - rangeMin < randomRange) {
+                        float deficit = randomRange - (rangeMax - rangeMin);
+                        if (rangeMin > minValue) {
+                            rangeMin = clamp(rangeMin - deficit * 0.5f, minValue, rangeMin);
+                        }
+                        if (rangeMax < maxValue) {
+                            rangeMax = clamp(rangeMax + deficit * 0.5f, rangeMax, maxValue);
+                        }
+                    }
+
+                    paramTargetValues[i] = random::uniform() * (rangeMax - rangeMin) + rangeMin;
+                } else {
+                    paramTargetValues[i] = paramSourceValues[i];
+                }
+            } else {
+                paramTargetValues[i] = paramSourceValues[i];  // Keep parameter unchanged
+            }
+        }
+
+        // Start smooth randomization
+        smoothRandomizeActive = true;
+        smoothRandomizeTimer = 0.0f;
+
+        // All ParamQuantities have randomizeEnabled = false (see constructor),
+        // so the base call only dispatches the deprecated onRandomize() hook.
+        Module::onRandomize(e);
     }
 
     json_t* dataToJson() override {
         json_t* rootJ = json_object();
-        json_object_set_new(rootJ, "oversamplingIndex", json_integer(oversamplingIndex));
+        json_object_set_new(rootJ, "oversampleRate", json_integer(oversampleRate));
         json_object_set_new(rootJ, "attackTime", json_real(attackTime));
+        // Save randomization settings
+        json_object_set_new(rootJ, "randomizeGlideTime", json_real(randomizeGlideTime));
+        json_object_set_new(rootJ, "randomAmount", json_real(randomAmount));
+        // Save random exclusion settings
+        json_object_set_new(rootJ, "excludeFinalFreqFromRandom", json_boolean(excludeFinalFreqFromRandom));
+        json_object_set_new(rootJ, "excludeDecayFromRandom", json_boolean(excludeDecayFromRandom));
         return rootJ;
     }
 
     void dataFromJson(json_t* rootJ) override {
-        json_t* oversamplingIndexJ = json_object_get(rootJ, "oversamplingIndex");
-        if (oversamplingIndexJ) {
-            oversamplingIndex = json_integer_value(oversamplingIndexJ);
-            oversampler.setOversamplingIndex(oversamplingIndex);
-            oversampler.reset(APP->engine->getSampleRate());
+
+        json_t* oversampleRateJ = json_object_get(rootJ, "oversampleRate");
+        if (oversampleRateJ) {
+            oversampleRate = json_integer_value(oversampleRateJ);
+            // Only allow 1x or 2x (4x/8x removed due to issues)
+            if (oversampleRate != 1 && oversampleRate != 2) {
+                oversampleRate = 2;  // Default to 2x if invalid
+            }
         }
+
+        // Update oversampling filters with loaded settings
+        setupOversamplingFilters();
 
         json_t* attackTimeJ = json_object_get(rootJ, "attackTime");
         if (attackTimeJ) {
             attackTime = json_real_value(attackTimeJ);
+            attackTime = clamp(attackTime, 0.0001f, 0.1f);  // Clamp to valid range
         }
+
+        // Load randomization settings
+        json_t* randomizeGlideTimeJ = json_object_get(rootJ, "randomizeGlideTime");
+        if (randomizeGlideTimeJ)
+            randomizeGlideTime = json_real_value(randomizeGlideTimeJ);
+
+        json_t* randomAmountJ = json_object_get(rootJ, "randomAmount");
+        if (randomAmountJ)
+            randomAmount = json_real_value(randomAmountJ);
+
+        // Load random exclusion settings
+        json_t* excludeFinalFreqFromRandomJ = json_object_get(rootJ, "excludeFinalFreqFromRandom");
+        if (excludeFinalFreqFromRandomJ)
+            excludeFinalFreqFromRandom = json_boolean_value(excludeFinalFreqFromRandomJ);
+
+        json_t* excludeDecayFromRandomJ = json_object_get(rootJ, "excludeDecayFromRandom");
+        if (excludeDecayFromRandomJ)
+            excludeDecayFromRandom = json_boolean_value(excludeDecayFromRandomJ);
+    }
+
+
+
+    // Helper struct to hold all per-sample processing state
+    struct ProcessState {
+        float modFreq;
+        float waveMorph;
+        float finalFreq;
+        float fmModAmount;
+        float foldAmount;
+        float tmAmount;
+        float rectifyAmount;
+        float rectModAmount;
+        float lpfCutoff;
+        float bassAmount;
+        float triggerVoltage;
+        float decayTime;
+        bool isLongDecay;
+    };
+
+    // Process a single sample at potentially oversampled rate
+    // Returns: {modOutput, finalOutput, finalSineOutput}
+    std::tuple<float, float, float> processSingleSample(const ProcessState& state, float oversampledSampleTime) {
+        float modOutput = 0.f;
+        float modSignal = 0.f;
+
+        // Check if external modulation input is connected
+        if (inputs[MOD_EXT_IN].isConnected()) {
+            // Use external input (assuming ±5V audio range)
+            modSignal = inputs[MOD_EXT_IN].getVoltage() / 5.f; // Normalize to ±1
+            modSignal = clamp(modSignal, -1.f, 1.f);
+            modOutput = (modSignal + 1.f) * 5.f; // Convert -1..1 to 0..10V
+        } else {
+            // Use internal oscillator
+            float deltaPhase = state.modFreq * oversampledSampleTime;
+            modPhase += deltaPhase;
+            if (modPhase >= 1.f) {
+                modPhase -= 1.f;
+            }
+
+            // Generate morphing waveform with PolyBLEP (bipolar -1 to 1)
+            modSignal = generateMorphingWave(modPhase, state.waveMorph, deltaPhase);
+            modOutput = (modSignal + 1.f) * 5.f; // Convert -1..1 to 0..10V
+        }
+
+        // Calculate VCA gains
+        float modVcaGain, finalVcaGain;
+        if (state.isLongDecay) {
+            modVcaGain = 1.f;
+            finalVcaGain = 1.f;
+        } else {
+            const float fixedCurve = -0.95f;
+            modVcaGain = modEnvelope.process(oversampledSampleTime, state.triggerVoltage, attackTime, state.decayTime, fixedCurve);
+            finalVcaGain = finalEnvelope.process(oversampledSampleTime, state.triggerVoltage, attackTime, state.decayTime, fixedCurve);
+        }
+
+        // Calculate modulation signal (post-VCA) for FM/TM/AM
+        float modOutputWithVca = modOutput * modVcaGain;
+        float modSignalForModulation = modSignal * modVcaGain;
+
+        // Track previous FINAL phase for sync detection (FINAL syncs MOD)
+        prevFinalPhase = finalPhase;
+
+        // Calculate base phase increment
+        float basePhaseInc = state.finalFreq * oversampledSampleTime;
+
+        // Calculate FM phase increment
+        float fmPhaseInc = 0.0f;
+        if (state.fmModAmount > 0.0f) {
+            float fmIndex = state.fmModAmount * state.fmModAmount * 4.f;
+            fmPhaseInc = state.finalFreq * modSignalForModulation * fmIndex * oversampledSampleTime;
+        }
+
+        // Total phase increment can be negative for true TZ-FM
+        float finalDeltaPhase = basePhaseInc + fmPhaseInc;
+
+        // Update final phase with TZ-FM phase increment
+        finalPhase += finalDeltaPhase;
+
+        // Get sync mode
+        int syncMode = (int)params[SYNC_MODE].getValue();
+
+        // Detect sync trigger BEFORE wrapping
+        bool syncTrigger = false;
+        if (finalPhase >= 1.0f && prevFinalPhase < 1.0f) {
+            syncTrigger = true;
+        }
+        if (finalPhase < 0.0f && prevFinalPhase >= 0.0f) {
+            syncTrigger = true;
+        }
+
+        // Apply sync to MOD oscillator based on mode
+        if (syncTrigger && syncMode > 0) {
+            if (syncMode == 2) {
+                modPhase = 0.f;  // Hard sync
+            } else if (syncMode == 1) {
+                if (modPhase > 0.5f) {  // Soft sync
+                    modPhase = 0.f;
+                }
+            }
+        }
+
+        // Wrap phase to [0, 1]
+        finalPhase = finalPhase - std::floor(finalPhase);
+
+        float finalSignal;
+
+        // Check if external final input is connected
+        if (inputs[FINAL_EXT_IN].isConnected()) {
+            finalSignal = inputs[FINAL_EXT_IN].getVoltage() / 5.f;
+            finalSignal = clamp(finalSignal, -1.f, 1.f);
+        } else {
+            // Generate Buchla-style "sine" with harmonics
+            float fundamental = std::sin(2.f * PI_F * finalPhase);
+            float harmonic2 = 0.08f * std::sin(4.f * PI_F * finalPhase);
+            float harmonic3 = 0.05f * std::sin(6.f * PI_F * finalPhase);
+            finalSignal = (fundamental + harmonic2 + harmonic3) * 0.92f;
+        }
+
+        // Store clean sine for later
+        float cleanSine = finalSignal;
+
+        // Apply wavefolding with TM modulation
+        float foldAmountWithMod = state.foldAmount;
+        if (state.tmAmount > 0.0f) {
+            // Modulate fold amount with the post-VCA mod signal
+            // modSignalForModulation ranges from -1 to 1, convert to 0-1 for unipolar modulation
+            float timbreModulation = (modSignalForModulation * 0.5f + 0.5f) * state.tmAmount;
+            foldAmountWithMod += timbreModulation;
+            foldAmountWithMod = clamp(foldAmountWithMod, 0.f, 1.f);
+        }
+
+        if (foldAmountWithMod > 0.0f) {
+            finalSignal = wavefold(finalSignal, foldAmountWithMod);
+        }
+
+        // Apply rectification with RECT modulation
+        float rectifyAmountWithMod = state.rectifyAmount;
+        if (state.rectModAmount > 0.0f) {
+            // Modulate rectification with the post-VCA mod signal
+            float rectModulation = (modSignalForModulation * 0.5f + 0.5f) * state.rectModAmount;
+            rectifyAmountWithMod += rectModulation;
+            rectifyAmountWithMod = clamp(rectifyAmountWithMod, 0.f, 1.f);
+        }
+
+        finalSignal = asymmetricRectifier(finalSignal, rectifyAmountWithMod);
+
+        // Apply lowpass filter
+        lpFilter.setCutoff(state.lpfCutoff);
+        finalSignal = lpFilter.process(finalSignal);
+
+        // Apply VCA and scale to ±5V
+        float finalOutput = finalSignal * 5.f * finalVcaGain;
+        float finalSineOutput = cleanSine * 5.f * finalVcaGain;
+
+        // Apply BASS knob
+        if (state.bassAmount > 0.0f) {
+            float cleanSineScaled = finalSineOutput * state.bassAmount * 2.0f;
+            finalOutput = finalOutput + cleanSineScaled;
+
+            // Soft clipping
+            if (std::abs(finalOutput) > 5.0f) {
+                float sign = finalOutput > 0 ? 1.0f : -1.0f;
+                float excess = std::abs(finalOutput) - 5.0f;
+                finalOutput = sign * (5.0f + std::tanh(excess * 0.3f) * 2.0f);
+            }
+        }
+
+        return std::make_tuple(modOutputWithVca, finalOutput, finalSineOutput);
     }
 
     void process(const ProcessArgs& args) override {
+        // Handle smooth randomization
+        if (smoothRandomizeActive) {
+            smoothRandomizeTimer += args.sampleTime;
+            float progress = smoothRandomizeTimer / randomizeGlideTime;
+
+            if (progress >= 1.0f) {
+                // Randomization complete
+                progress = 1.0f;
+                smoothRandomizeActive = false;
+            }
+
+            // Smooth interpolation using sine curve for more natural feel
+            float smoothProgress = (1.0f - cosf(progress * PI_F)) * 0.5f;
+
+            // Apply interpolated values to parameters
+            for (int i = 0; i < PARAMS_LEN; i++) {
+                // Check if this parameter should be excluded from smooth randomization
+                bool shouldExclude = false;
+                if (i == FINAL_FREQ && excludeFinalFreqFromRandom) {
+                    shouldExclude = true;
+                }
+                if (i == DECAY && excludeDecayFromRandom) {
+                    shouldExclude = true;
+                }
+
+                if (!shouldExclude) {
+                    float currentValue = paramSourceValues[i] + (paramTargetValues[i] - paramSourceValues[i]) * smoothProgress;
+                    params[i].setValue(currentValue);
+                }
+            }
+        }
+
         // Update smoothed parameter targets
         smoothedModFreq.setTarget(params[MOD_FREQ].getValue());
         smoothedFinalFreq.setTarget(params[FINAL_FREQ].getValue());
@@ -505,30 +1116,39 @@ struct NIGOQ : Module {
         float modFreqKnob = smoothedModFreq.process();
         const float kModFreqKnobMin = 0.001f;
         const float kModFreqKnobMax = 6000.0f;
-        float modFreq = kModFreqKnobMin * std::pow(kModFreqKnobMax / kModFreqKnobMin, modFreqKnob);
+        // 2x 超取樣時這些值只在區塊開頭使用，其餘取樣只推進平滑器
+        bool needState = (oversampleRate == 1) || (processPosition >= BLOCK_SIZE);
+        float modFreq = !needState ? 0.0f : kModFreqKnobMin * std::pow(kModFreqKnobMax / kModFreqKnobMin, modFreqKnob);
 
-        // Apply 1V/Oct CV
-        if (inputs[MOD_1VOCT].isConnected()) {
+        // Apply 1V/Oct CV if connected
+        if (needState && inputs[MOD_1VOCT].isConnected()) {
             float voct = inputs[MOD_1VOCT].getVoltage();
             modFreq *= std::pow(2.f, voct);
         }
 
-        // Apply FM
+        // Apply FM if connected
         if (inputs[MOD_FM_IN].isConnected()) {
             float fmAmount = params[MOD_FM_ATTEN].getValue();
-            float fmSignal = inputs[MOD_FM_IN].getVoltage() / 5.f;
+            float fmSignal = inputs[MOD_FM_IN].getVoltage() / 5.f; // Normalize to ±1
             modFreq *= (1.f + fmSignal * fmAmount);
         }
 
-        modFreq = clamp(modFreq, 0.001f, args.sampleRate / 2.f);
+        // Clamp frequency to valid range
+        modFreq = clamp(modFreq, 0.001f, args.sampleRate * oversampleRate / 2.f);
 
         // Get wave morph parameter
         float waveMorph = smoothedWaveMorph.process();
+
+        // Apply wave CV if connected
         if (inputs[MOD_WAVE_CV].isConnected()) {
-            float waveCV = inputs[MOD_WAVE_CV].getVoltage() / 10.f;
+            float cv = inputs[MOD_WAVE_CV].getVoltage();
+            float waveCV = cv / 10.f; // Normalize 0-10V to 0-1
             waveMorph = clamp(waveMorph + waveCV, 0.f, 1.f);
         }
 
+        //  ===== BLOCK-BASED OVERSAMPLE PROCESSING (Surge XT style) =====
+
+        // Prepare processing state from current parameters
         // Get decay parameter
         float decayParam = params[DECAY].getValue();
         float decayTime;
@@ -538,73 +1158,27 @@ struct NIGOQ : Module {
             decayTime = 0.3f + (decayParam - 0.5f) * 5.4f;
         }
 
-        // If no trigger input connected, always produce sound (drone mode)
-        float triggerVoltage = inputs[TRIG_IN].isConnected() ? inputs[TRIG_IN].getVoltage() : 10.0f;
-        bool isLongDecay = (decayTime >= 3.f) || !inputs[TRIG_IN].isConnected();
+        float triggerVoltage = inputs[TRIG_IN].isConnected() ? inputs[TRIG_IN].getVoltage() : 0.0f;
+        bool isLongDecay = (decayTime >= 3.f);
 
         if (isLongDecay) {
             modEnvelope.reset();
             finalEnvelope.reset();
         }
 
-        // Get attack time from parameter (0.1ms - 100ms)
-        float attackTimeKnob = params[ATTACK_TIME].getValue();
-        const float kAttackTimeMin = 0.1f / 1000.f;  // 0.1ms in seconds
-        const float kAttackTimeMax = 100.f / 1000.f;  // 100ms in seconds
-        attackTime = kAttackTimeMin * std::pow(kAttackTimeMax / kAttackTimeMin, attackTimeKnob);
-
-        // Calculate VCA gains
-        float modVcaGain, finalVcaGain;
-        if (isLongDecay) {
-            modVcaGain = 1.f;
-            finalVcaGain = 1.f;
-        } else {
-            const float fixedCurve = -0.95f;
-            modVcaGain = modEnvelope.process(args.sampleTime, triggerVoltage, attackTime, decayTime, fixedCurve);
-            finalVcaGain = finalEnvelope.process(args.sampleTime, triggerVoltage, attackTime, decayTime, fixedCurve);
-        }
-
-        // Generate MOD signal
-        float modOutput = 0.f;
-        float modSignal = 0.f;
-
-        if (inputs[MOD_EXT_IN].isConnected()) {
-            modSignal = inputs[MOD_EXT_IN].getVoltage() / 5.f;
-            modSignal = clamp(modSignal, -1.f, 1.f);
-            modOutput = (modSignal + 1.f) * 5.f;
-        } else {
-            float deltaPhase = modFreq * args.sampleTime;
-            modPhase += deltaPhase;
-            if (modPhase >= 1.f) {
-                modPhase -= 1.f;
-            }
-
-            modSignal = generateMorphingWave(modPhase, waveMorph, deltaPhase);
-            modOutput = (modSignal + 1.f) * 5.f;
-        }
-
-        // Apply VCA to MOD
-        float modOutputWithVca = modOutput * modVcaGain;
-        float modSignalForModulation;
-        if (inputs[MOD_EXT_IN].isConnected()) {
-            modSignalForModulation = modSignal * modVcaGain;
-        } else {
-            modSignalForModulation = (modOutputWithVca - 5.f) / 5.f;
-        }
-
         // Get FINAL frequency
         float finalFreqKnob = smoothedFinalFreq.process();
         const float kFinalFreqKnobMin = 20.0f;
         const float kFinalFreqKnobMax = 8000.0f;
-        float finalFreq = kFinalFreqKnobMin * std::pow(kFinalFreqKnobMax / kFinalFreqKnobMin, finalFreqKnob);
+        float finalFreq = !needState ? 0.0f : kFinalFreqKnobMin * std::pow(kFinalFreqKnobMax / kFinalFreqKnobMin, finalFreqKnob);
 
-        // Apply 1V/Oct CV
-        if (inputs[FINAL_1VOCT].isConnected()) {
+        // Apply 1V/Oct CV if connected
+        if (needState && inputs[FINAL_1VOCT].isConnected()) {
             float voct = inputs[FINAL_1VOCT].getVoltage();
             finalFreq *= std::pow(2.f, voct);
         }
 
-        // Apply external Linear FM
+        // Apply external Linear FM if connected
         if (inputs[FINAL_FM_IN].isConnected()) {
             float fmAmount = params[FINAL_FM_ATTEN].getValue();
             float fmSignal = inputs[FINAL_FM_IN].getVoltage() / 5.f;
@@ -614,78 +1188,18 @@ struct NIGOQ : Module {
         // Internal FM amount
         float fmModAmount = smoothedFmAmt.process();
         if (inputs[FM_AMT_CV].isConnected()) {
+            float cv = inputs[FM_AMT_CV].getVoltage();
             float fmAttenuation = params[FM_AMT_ATTEN].getValue();
-            float fmCV = inputs[FM_AMT_CV].getVoltage() / 10.f;
+            float fmCV = cv / 10.f;
             fmModAmount += fmCV * fmAttenuation;
             fmModAmount = clamp(fmModAmount, 0.f, 1.f);
         }
 
-        // Track previous phase for sync
-        prevFinalPhase = finalPhase;
-
-        // Calculate base phase increment
-        float basePhaseInc = finalFreq * args.sampleTime;
-
-        // Calculate FM phase increment
-        float fmPhaseInc = 0.0f;
-        if (fmModAmount > 0.0f) {
-            float fmIndex = fmModAmount * fmModAmount * 4.f;
-            fmPhaseInc = finalFreq * modSignalForModulation * fmIndex * args.sampleTime;
-        }
-
-        // Total phase increment (can be negative for TZ-FM)
-        float finalDeltaPhase = basePhaseInc + fmPhaseInc;
-
-        // Update final phase
-        finalPhase += finalDeltaPhase;
-
-        // Get sync mode
-        int syncMode = (int)params[SYNC_MODE].getValue();
-
-        // Detect sync trigger BEFORE wrapping
-        bool syncTrigger = false;
-        if (finalPhase >= 1.0f && prevFinalPhase < 1.0f) {
-            syncTrigger = true;
-        }
-        if (finalPhase < 0.0f && prevFinalPhase >= 0.0f) {
-            syncTrigger = true;
-        }
-
-        // Apply sync to MOD oscillator
-        if (syncTrigger && syncMode > 0) {
-            if (syncMode == 2) {
-                modPhase = 0.f;  // Hard sync
-            } else if (syncMode == 1) {
-                if (modPhase > 0.5f) {  // Soft sync
-                    modPhase = 0.f;
-                }
-            }
-        }
-
-        // Wrap phase to [0, 1]
-        finalPhase = finalPhase - std::floor(finalPhase);
-
-        float finalSignal;
-
-        // Generate FINAL signal
-        if (inputs[FINAL_EXT_IN].isConnected()) {
-            finalSignal = inputs[FINAL_EXT_IN].getVoltage() / 5.f;
-            finalSignal = clamp(finalSignal, -1.f, 1.f);
-        } else {
-            // Buchla-style "sine" with harmonics
-            float fundamental = std::sin(2.f * M_PI * finalPhase);
-            float harmonic2 = 0.08f * std::sin(4.f * M_PI * finalPhase);
-            float harmonic3 = 0.05f * std::sin(6.f * M_PI * finalPhase);
-            finalSignal = (fundamental + harmonic2 + harmonic3) * 0.92f;
-        }
-
-        // Store clean sine
-        float cleanSine = finalSignal;
-
         // Get fold amount
         float foldAmount = smoothedHarmonics.process();
         if (inputs[HARMONICS_CV].isConnected()) {
-            float foldCV = inputs[HARMONICS_CV].getVoltage() / 10.f;
+            float cv = inputs[HARMONICS_CV].getVoltage();
+            float foldCV = cv / 10.f;
             foldAmount += foldCV;
             foldAmount = clamp(foldAmount, 0.f, 1.f);
         }
@@ -693,117 +1207,131 @@ struct NIGOQ : Module {
         // TM amount
         float tmAmount = smoothedFoldAmt.process();
         if (inputs[FOLD_AMT_CV].isConnected()) {
+            float cv = inputs[FOLD_AMT_CV].getVoltage();
             float tmAttenuation = params[FOLD_AMT_ATTEN].getValue();
-            float tmCV = inputs[FOLD_AMT_CV].getVoltage() / 10.f;
+            float tmCV = cv / 10.f;
             tmAmount += tmCV * tmAttenuation;
             tmAmount = clamp(tmAmount, 0.f, 1.f);
         }
 
-        // Calculate modulation amounts for nonlinear processing
-        float foldAmountWithMod = foldAmount;
-        if (tmAmount > 0.0f) {
-            float timbreModulation = (modSignalForModulation * 0.5f + 0.5f) * tmAmount;
-            foldAmountWithMod += timbreModulation;
-            foldAmountWithMod = clamp(foldAmountWithMod, 0.f, 1.f);
-        }
-
+        // Rectify amount
         float rectifyAmount = smoothedOrder.process();
         if (inputs[ORDER_CV].isConnected()) {
-            float rectifyCV = inputs[ORDER_CV].getVoltage() / 10.f;
+            float cv = inputs[ORDER_CV].getVoltage();
+            float rectifyCV = cv / 10.f;
             rectifyAmount += rectifyCV;
             rectifyAmount = clamp(rectifyAmount, 0.f, 1.f);
         }
 
+        // RECT modulation amount
         float rectModAmount = smoothedSymAmt.process();
         if (inputs[AM_AMT_CV].isConnected()) {
+            float cv = inputs[AM_AMT_CV].getVoltage();
             float rectModAttenuation = params[AM_AMT_ATTEN].getValue();
-            float rectModCV = inputs[AM_AMT_CV].getVoltage() / 10.f;
+            float rectModCV = cv / 10.f;
             rectModAmount += rectModCV * rectModAttenuation;
             rectModAmount = clamp(rectModAmount, 0.f, 1.f);
-        }
-
-        float rectifyAmountWithMod = rectifyAmount;
-        if (rectModAmount > 0.0f) {
-            float rectModulation = (modSignalForModulation * 0.5f + 0.5f) * rectModAmount;
-            rectifyAmountWithMod += rectModulation;
-            rectifyAmountWithMod = clamp(rectifyAmountWithMod, 0.f, 1.f);
-        }
-
-        // Apply nonlinear processing with oversampling (like ChoppingKinky)
-        if (oversamplingIndex == 0) {
-            // No oversampling
-            if (foldAmountWithMod > 0.0f) {
-                finalSignal = wavefold(finalSignal, foldAmountWithMod);
-            }
-            finalSignal = asymmetricRectifier(finalSignal, rectifyAmountWithMod);
-        } else {
-            // With oversampling
-            oversampler.upsample(finalSignal);
-            float* osBuffer = oversampler.getOSBuffer();
-
-            for (int k = 0; k < oversampler.getOversamplingRatio(); k++) {
-                if (foldAmountWithMod > 0.0f) {
-                    osBuffer[k] = wavefold(osBuffer[k], foldAmountWithMod);
-                }
-                osBuffer[k] = asymmetricRectifier(osBuffer[k], rectifyAmountWithMod);
-            }
-
-            finalSignal = oversampler.downsample();
         }
 
         // LPF cutoff
         float lpfCutoffParam = smoothedLpfCutoff.process();
         const float kLpfCutoffMin = 10.0f;
         const float kLpfCutoffMax = 20000.0f;
-        float lpfCutoff = kLpfCutoffMin * std::pow(kLpfCutoffMax / kLpfCutoffMin, lpfCutoffParam);
+        float lpfCutoff = !needState ? 0.0f : kLpfCutoffMin * std::pow(kLpfCutoffMax / kLpfCutoffMin, lpfCutoffParam);
 
-        if (inputs[LPF_CUTOFF_CV].isConnected()) {
-            float lpfCV = inputs[LPF_CUTOFF_CV].getVoltage() / 10.f;
+        if (needState && inputs[LPF_CUTOFF_CV].isConnected()) {
+            float cv = inputs[LPF_CUTOFF_CV].getVoltage();
+            float lpfCV = cv / 10.f;
             float cvAmount = lpfCV * 2.f - 1.f;
             lpfCutoff *= std::pow(2.f, cvAmount * 2.f);
         }
 
-        lpfCutoff = clamp(lpfCutoff, 20.f, args.sampleRate / 2.f * 0.49f);
+        lpfCutoff = clamp(lpfCutoff, 20.f, args.sampleRate * oversampleRate / 2.f * 0.49f);
 
-        // Apply lowpass filter
-        lpFilter.setCutoff(lpfCutoff);
-        finalSignal = lpFilter.process(finalSignal);
-
-        // Apply VCA and scale to ±5V
-        float finalOutput = finalSignal * 5.f * finalVcaGain;
-        float finalSineOutput = cleanSine * 5.f * finalVcaGain;
-
-        // Apply BASS knob
+        // Bass amount
         float bassAmount = smoothedBass.process();
-        if (bassAmount > 0.0f) {
-            float cleanSineScaled = finalSineOutput * bassAmount * 2.0f;
-            finalOutput = finalOutput + cleanSineScaled;
 
-            // Soft clipping
-            if (std::abs(finalOutput) > 5.0f) {
-                float sign = finalOutput > 0 ? 1.0f : -1.0f;
-                float excess = std::abs(finalOutput) - 5.0f;
-                finalOutput = sign * (5.0f + std::tanh(excess * 0.3f) * 2.0f);
+        // Build processing state
+        ProcessState state;
+        state.modFreq = modFreq;
+        state.waveMorph = waveMorph;
+        state.finalFreq = finalFreq;
+        state.fmModAmount = fmModAmount;
+        state.foldAmount = foldAmount;
+        state.tmAmount = tmAmount;
+        state.rectifyAmount = rectifyAmount;
+        state.rectModAmount = rectModAmount;
+        state.lpfCutoff = lpfCutoff;
+        state.bassAmount = bassAmount;
+        state.triggerVoltage = triggerVoltage;
+        state.decayTime = decayTime;
+        state.isLongDecay = isLongDecay;
+
+        // ===== BLOCK PROCESSING (Like Surge XT) =====
+        // Output variables for this sample
+        float modOutputFinal, finalOutputFinal, finalSineOutputFinal;
+
+        if (oversampleRate == 1) {
+            // No oversampling - direct processing
+            auto [modOut, finalOut, sineOut] = processSingleSample(state, args.sampleTime);
+            modOutputFinal = modOut;
+            finalOutputFinal = finalOut;
+            finalSineOutputFinal = sineOut;
+        } else {
+            // Block-based 2x oversampling (only 2x supported)
+            if (processPosition >= BLOCK_SIZE) {
+                processPosition = 0;
+
+                // Calculate oversample time (2x only)
+                float oversampledSampleTime = args.sampleTime / 2.0f;
+                int blockSizeOS = BLOCK_SIZE * 2;  // 16 samples
+
+                // Process entire block at 2x rate
+                for (int i = 0; i < blockSizeOS; i++) {
+                    auto [modOut, finalOut, sineOut] = processSingleSample(state, oversampledSampleTime);
+                    modOutputBuffer[i] = modOut;
+                    finalOutputBuffer[i] = finalOut;
+                    finalSineBuffer[i] = sineOut;
+                }
+
+                // Downsample: 2x → 1x (16 → 8 samples)
+                downFilter1.process(modOutputBuffer, BLOCK_SIZE * 2);
+                downFilter2.process(finalOutputBuffer, BLOCK_SIZE * 2);
+                downFilter3.process(finalSineBuffer, BLOCK_SIZE * 2);
+
+                // Copy downsampled results 
+                for (int i = 0; i < BLOCK_SIZE; i++) {
+                    modOutputDownsampled[i] = modOutputBuffer[i];
+                    finalOutputDownsampled[i] = finalOutputBuffer[i];
+                    finalSineDownsampled[i] = finalSineBuffer[i];
+                }
             }
+
+            // Output current sample from downsampled buffers
+            modOutputFinal = modOutputDownsampled[processPosition];
+            finalOutputFinal = finalOutputDownsampled[processPosition];
+            finalSineOutputFinal = finalSineDownsampled[processPosition];
+
+            processPosition++;
         }
 
         // Set outputs
-        outputs[MOD_SIGNAL_OUT].setVoltage(modOutputWithVca);
-        outputs[FINAL_SINE_OUT].setVoltage(finalSineOutput);
-        outputs[FINAL_FINAL_OUT].setVoltage(finalOutput);
+        outputs[MOD_SIGNAL_OUT].setVoltage(modOutputFinal);
+        outputs[FINAL_SINE_OUT].setVoltage(finalSineOutputFinal);
+        outputs[FINAL_FINAL_OUT].setVoltage(finalOutputFinal);
 
         // Trigger light control
         bool trig = !params[TRIG_PARAM].getValue();
-        lights[TRIG_LIGHT].setBrightness(trig ? 1.0f : 0.0f);
+        lights[TRIG_LIGHT].setBrightness(trig);
 
-        // Scope recording (like Observer)
+        // Scope recording
         if (bufferIndex >= SCOPE_BUFFER_SIZE) {
             bool triggered = false;
 
             if (!trig) {
                 triggered = true;
             } else {
-                if (scopeTriggers[0].process(rescale(finalSineOutput, 0.f, 0.001f, 0.f, 1.f))) {
+                if (scopeTriggers[0].process(rescale(finalSineOutputFinal, 0.f, 0.001f, 0.f, 1.f))) {
                     triggered = true;
                 }
             }
@@ -821,8 +1349,8 @@ struct NIGOQ : Module {
             float deltaTime = dsp::exp2_taylor5(-params[SCOPE_TIME].getValue()) / SCOPE_BUFFER_SIZE;
             int frameCount = (int) std::ceil(deltaTime * args.sampleRate);
 
-            float modSample = modOutputWithVca / 5.0f - 1.0f;  // Convert 0-10V to -1 to 1
-            float finalSample = finalOutput / 5.0f;  // Convert ±5V to ±1
+            float modSample = modOutputFinal / 5.0f - 1.0f;
+            float finalSample = finalOutputFinal / 5.0f;
             currentFinal.min = std::min(currentFinal.min, finalSample);
             currentFinal.max = std::max(currentFinal.max, finalSample);
             currentMod.min = std::min(currentMod.min, modSample);
@@ -840,7 +1368,6 @@ struct NIGOQ : Module {
     }
 };
 
-// Dual-track Scope Display Widget (like VCV version)
 struct NIGOQScopeDisplay : LedDisplay {
     NIGOQ* module;
 
@@ -986,9 +1513,6 @@ struct NIGOQWidget : ModuleWidget {
         addParam(createParamCentered<CKSSThree>(Vec(90, 85), module, NIGOQ::SYNC_MODE));
         addParam(createParamCentered<Trimpot>(Vec(145, 270), module, NIGOQ::SCOPE_TIME));
 
-        // Attack time (invisible, not shown on panel but stored in patch)
-        addParam(createParamCentered<Trimpot>(Vec(0, 0), module, NIGOQ::ATTACK_TIME));
-
         // CV inputs and FM
         addParam(createParamCentered<Trimpot>(Vec(77, 310), module, NIGOQ::MOD_FM_ATTEN));
         addParam(createParamCentered<Trimpot>(Vec(108, 310), module, NIGOQ::FINAL_FM_ATTEN));
@@ -1005,7 +1529,7 @@ struct NIGOQWidget : ModuleWidget {
         addChild(scopeDisplay);
 
         // Trigger button and light (next to scope)
-        addParam(createParamCentered<TL1105>(Vec(110, 345), module, NIGOQ::TRIG_PARAM));
+        addParam(createParamCentered<VCVLatch>(Vec(110, 345), module, NIGOQ::TRIG_PARAM));
         addChild(createLightCentered<MediumLight<RedLight>>(Vec(110, 330), module, NIGOQ::TRIG_LIGHT));
 
         // Outputs
@@ -1018,17 +1542,232 @@ struct NIGOQWidget : ModuleWidget {
         NIGOQ* module = dynamic_cast<NIGOQ*>(this->module);
         if (!module) return;
 
-        menu->addChild(new MenuSeparator());
+
+        menu->addChild(new MenuSeparator);
+
         menu->addChild(createMenuLabel("Oversampling"));
-        menu->addChild(createIndexSubmenuItem("Oversampling",
-            {"Off", "x2", "x4", "x8", "x16"},
-            [=]() { return module->oversamplingIndex; },
-            [=](int mode) {
-                module->oversamplingIndex = mode;
-                module->oversampler.setOversamplingIndex(mode);
-                module->oversampler.reset(APP->engine->getSampleRate());
+
+        // Simple checkbox for 2x oversample on/off
+        struct OversampleMenuItem : MenuItem {
+            NIGOQ* module;
+            void onAction(const event::Action& e) override {
+                module->oversampleRate = (module->oversampleRate == 2) ? 1 : 2;
+                module->setupOversamplingFilters();
             }
-        ));
+        };
+
+        OversampleMenuItem* oversampleItem = createMenuItem<OversampleMenuItem>("2x Oversample", CHECKMARK(module->oversampleRate == 2));
+        oversampleItem->module = module;
+        menu->addChild(oversampleItem);
+
+        menu->addChild(new MenuSeparator);
+
+        menu->addChild(createMenuLabel("Attack Time"));
+
+        struct AttackTimeSlider : ui::Slider {
+            struct AttackTimeQuantity : Quantity {
+                NIGOQ* module;
+                AttackTimeQuantity(NIGOQ* module) : module(module) {}
+
+                void setValue(float value) override {
+                    if (module) {
+                        value = clamp(value, 0.0f, 1.0f);
+                        // Map 0-1 to 0.1ms - 100ms with exponential scaling
+                        float minAttack = 0.0001f;  // 0.1 ms
+                        float maxAttack = 0.1f;     // 100 ms
+                        // Exponential mapping for better control at low values
+                        module->attackTime = minAttack * std::pow(maxAttack / minAttack, value);
+                    }
+                }
+
+                float getValue() override {
+                    if (module) {
+                        float minAttack = 0.0001f;
+                        float maxAttack = 0.1f;
+                        // Reverse exponential mapping
+                        return std::log(module->attackTime / minAttack) / std::log(maxAttack / minAttack);
+                    }
+                    return 0.21f;  // Default position for 1ms
+                }
+
+                float getMinValue() override { return 0.0f; }
+                float getMaxValue() override { return 1.0f; }
+                float getDefaultValue() override { return 0.21f; }  // Default for 1ms
+                std::string getLabel() override { return "Attack Time"; }
+                std::string getUnit() override { return " ms"; }
+                std::string getDisplayValueString() override {
+                    if (module) {
+                        float ms = module->attackTime * 1000.0f;
+                        if (ms < 1.0f) {
+                            return string::f("%.2f", ms);
+                        } else if (ms < 10.0f) {
+                            return string::f("%.1f", ms);
+                        } else {
+                            return string::f("%.0f", ms);
+                        }
+                    }
+                    return "1.00";
+                }
+            };
+
+            AttackTimeSlider(NIGOQ* module) {
+                box.size.x = 200.0f;
+                quantity = new AttackTimeQuantity(module);
+            }
+
+            ~AttackTimeSlider() {
+                delete quantity;
+            }
+        };
+
+        AttackTimeSlider* slider = new AttackTimeSlider(module);
+
+        menu->addChild(slider);
+
+        menu->addChild(new MenuSeparator);
+
+        // Randomize Glide Time Slider
+        menu->addChild(createMenuLabel("Randomize Glide Time"));
+
+        struct GlideTimeSlider : ui::Slider {
+            struct GlideTimeQuantity : Quantity {
+                NIGOQ* module;
+                GlideTimeQuantity(NIGOQ* module) : module(module) {}
+
+                void setValue(float value) override {
+                    if (module) {
+                        value = clamp(value, 0.0f, 1.0f);
+                        // Map 0-1 to 0.1s - 30s with exponential scaling for better control
+                        float minGlide = 0.1f;   // 0.1 seconds
+                        float maxGlide = 30.0f;   // 30 seconds
+                        // Exponential mapping for more precision at low values
+                        module->randomizeGlideTime = minGlide * std::pow(maxGlide / minGlide, value);
+                    }
+                }
+
+                float getValue() override {
+                    if (module) {
+                        float minGlide = 0.1f;
+                        float maxGlide = 30.0f;
+                        // Reverse exponential mapping
+                        return std::log(module->randomizeGlideTime / minGlide) / std::log(maxGlide / minGlide);
+                    }
+                    return 0.37f;  // Default position for 1s
+                }
+
+                float getMinValue() override { return 0.0f; }
+                float getMaxValue() override { return 1.0f; }
+                float getDefaultValue() override { return 0.37f; }  // Default for 1s
+                std::string getLabel() override { return "Glide Time"; }
+                std::string getUnit() override { return " s"; }
+                std::string getDisplayValueString() override {
+                    if (module) {
+                        if (module->randomizeGlideTime < 1.0f) {
+                            return string::f("%.2f", module->randomizeGlideTime);
+                        } else if (module->randomizeGlideTime < 10.0f) {
+                            return string::f("%.1f", module->randomizeGlideTime);
+                        } else {
+                            return string::f("%.0f", module->randomizeGlideTime);
+                        }
+                    }
+                    return "1.00";
+                }
+            };
+
+            GlideTimeSlider(NIGOQ* module) {
+                box.size.x = 200.0f;
+                quantity = new GlideTimeQuantity(module);
+            }
+
+            ~GlideTimeSlider() {
+                delete quantity;
+            }
+        };
+
+        GlideTimeSlider* glideSlider = new GlideTimeSlider(module);
+        menu->addChild(glideSlider);
+
+        menu->addChild(new MenuSeparator);
+
+        // Random Amount Slider
+        menu->addChild(createMenuLabel("Random Amount"));
+
+        struct RandomAmountSlider : ui::Slider {
+            struct RandomAmountQuantity : Quantity {
+                NIGOQ* module;
+                RandomAmountQuantity(NIGOQ* module) : module(module) {}
+
+                void setValue(float value) override {
+                    if (module) {
+                        module->randomAmount = clamp(value, 0.0f, 1.0f);
+                    }
+                }
+
+                float getValue() override {
+                    if (module) {
+                        return module->randomAmount;
+                    }
+                    return 1.0f;
+                }
+
+                float getMinValue() override { return 0.0f; }
+                float getMaxValue() override { return 1.0f; }
+                float getDefaultValue() override { return 1.0f; }
+                std::string getLabel() override { return "Amount"; }
+                std::string getUnit() override { return "%"; }
+                std::string getDisplayValueString() override {
+                    if (module) {
+                        return string::f("%.0f", module->randomAmount * 100.0f);
+                    }
+                    return "100";
+                }
+            };
+
+            RandomAmountSlider(NIGOQ* module) {
+                box.size.x = 200.0f;
+                quantity = new RandomAmountQuantity(module);
+            }
+
+            ~RandomAmountSlider() {
+                delete quantity;
+            }
+        };
+
+        RandomAmountSlider* amountSlider = new RandomAmountSlider(module);
+        menu->addChild(amountSlider);
+
+        menu->addChild(new MenuSeparator);
+
+        // Random exclusion settings
+        menu->addChild(createMenuLabel("Randomization Exclusions"));
+
+        struct FinalFreqExcludeItem : MenuItem {
+            NIGOQ* module;
+            void onAction(const event::Action& e) override {
+                module->excludeFinalFreqFromRandom = !module->excludeFinalFreqFromRandom;
+            }
+        };
+
+        FinalFreqExcludeItem* finalFreqItem = createMenuItem<FinalFreqExcludeItem>(
+            "Final Frequency affected by Random",
+            CHECKMARK(!module->excludeFinalFreqFromRandom)
+        );
+        finalFreqItem->module = module;
+        menu->addChild(finalFreqItem);
+
+        struct DecayExcludeItem : MenuItem {
+            NIGOQ* module;
+            void onAction(const event::Action& e) override {
+                module->excludeDecayFromRandom = !module->excludeDecayFromRandom;
+            }
+        };
+
+        DecayExcludeItem* decayItem = createMenuItem<DecayExcludeItem>(
+            "Decay affected by Random",
+            CHECKMARK(!module->excludeDecayFromRandom)
+        );
+        decayItem->module = module;
+        menu->addChild(decayItem);
     }
 };
 

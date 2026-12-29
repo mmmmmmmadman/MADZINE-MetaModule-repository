@@ -97,10 +97,6 @@
 			"name": "KEN"
 		},
 		{
-			"slug": "Launchpad",
-			"name": "Launchpad"
-		},
-		{
 			"slug": "Pyramid",
 			"name": "Pyramid"
 		},
@@ -147,6 +143,14 @@
 		{
 			"slug": "UniRhythm",
 			"name": "Uni Rhythm"
+		},
+		{
+			"slug": "MADREPEATER",
+			"name": "MAD REPEATER"
+		},
+		{
+			"slug": "F",
+			"name": "F"
 		}
 	]
 }

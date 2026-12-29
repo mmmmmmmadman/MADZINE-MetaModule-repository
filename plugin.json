@@ -1,7 +1,7 @@
 {
   "slug": "MADZINE",
   "name": "MADZINE",
-  "version": "2.6.1",
+  "version": "2.9.0",
   "license": "GPL-3.0-or-later",
   "brand": "MADZINE",
   "author": "MAD",
@@ -34,7 +34,6 @@
     "EnvVCA6",
     "DECAPyramid",
     "KEN",
-    "Launchpad",
     "Pyramid",
     "SongMode",
     "UniversalRhythm",
@@ -180,12 +179,6 @@
       "tags": ["Mixer", "Utility"]
     },
     {
-      "slug": "Launchpad",
-      "name": "Launchpad",
-      "description": "8x8 grid CV/audio looper with session mode, per-cell recording, and send/return mixer",
-      "tags": ["Sampler", "Sequencer", "Recording", "Mixer"]
-    },
-    {
       "slug": "Pyramid",
       "name": "Pyramid",
       "description": "3D panning router",
@@ -256,6 +249,18 @@
       "name": "weiii documenta",
       "description": "Stereo audio recorder with slice scanning, morphing, feedback, and polyphonic playback",
       "tags": ["Sampler", "Recording", "Granular", "Effect"]
+    },
+    {
+      "slug": "MADREPEATER",
+      "name": "MAD REPEATER",
+      "description": "6HP single-stage envelope generator with clock sync, chainable to the right with F expanders for multi-stage envelopes",
+      "tags": ["Envelope generator", "Function generator"]
+    },
+    {
+      "slug": "F",
+      "name": "F",
+      "description": "4HP single-stage expander for MAD REPEATER, adds one level/curve/duration segment to the envelope chain",
+      "tags": ["Envelope generator", "Expander"]
     }
   ]
 }

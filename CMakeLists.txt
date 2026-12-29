@@ -6,7 +6,7 @@ if(NOT DEFINED METAMODULE_SDK_DIR)
 endif()
 
 project(MADZINE
-    VERSION 2.6.1
+    VERSION 2.9.0
     DESCRIPTION "MADZINE Modules for MetaModule"
     LANGUAGES C CXX ASM
 )
@@ -39,7 +39,6 @@ target_sources(MADZINE PRIVATE
     src/Runshow.cpp
     src/DECAPyramid.cpp
     src/KEN.cpp
-    src/Launchpad.cpp
     src/Pyramid.cpp
     src/SongMode.cpp
     src/UniversalRhythm.cpp
@@ -52,6 +51,8 @@ target_sources(MADZINE PRIVATE
     src/Ovomorph.cpp
     src/Runner.cpp
     src/UniRhythm.cpp
+    src/MADREPEATER.cpp
+    src/F.cpp
 )
 
 # Create plugin or assets depending on build mode

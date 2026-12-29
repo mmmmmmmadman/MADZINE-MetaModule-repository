@@ -28,8 +28,8 @@ static void generateTechnoEuclideanRhythm(bool pattern[], int length, int fill, 
             temp[i] = pattern[i];
         }
         for (int i = 0; i < length; ++i) {
-            int newIndex = (i + shift) % length;
-            pattern[newIndex] = temp[i];
+            int oldIndex = (i + shift) % length;
+            pattern[i] = temp[oldIndex];
         }
     }
 }

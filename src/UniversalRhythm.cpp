@@ -1,17 +1,17 @@
 #include "plugin.hpp"
 #include "WorldRhythm/PatternGenerator.hpp"
-#include "WorldRhythm/HumanizeEngine.hpp"
 #include "WorldRhythm/StyleProfiles.hpp"
 #include "WorldRhythm/MinimalDrumSynth.hpp"
-#include "WorldRhythm/RestEngine.hpp"
-#include "WorldRhythm/FillGenerator.hpp"
-#include "WorldRhythm/ArticulationEngine.hpp"
-#include "WorldRhythm/ArticulationProfiles.hpp"
 #include "WorldRhythm/KotekanEngine.hpp"
-#include "WorldRhythm/LlamadaEngine.hpp"
 #include "WorldRhythm/CrossRhythmEngine.hpp"
 #include "WorldRhythm/AsymmetricGroupingEngine.hpp"
 #include "WorldRhythm/AmenBreakEngine.hpp"
+#include "URVcvPlayback.hpp"
+#include "URVcvRegenWorker.hpp"
+#include <cmath>
+#include <vector>
+#include <algorithm>
+
 // ============================================================================
 // Universal Rhythm Module - 40HP
 // Cross-cultural rhythm generator with integrated synthesis
@@ -24,56 +24,67 @@
 // Style names and colors (MUJI-inspired pastel palette)
 // ============================================================================
 
-const char* STYLE_NAMES[10] = {
+// 2026-12-08: jazz removed (public index 0...8; WorldRhythm tables use
+// urvcv::ur_style_internal_index)
+static const char* STYLE_NAMES[9] = {
     "W.African", "Afro-Cuban", "Brazilian", "Balkan", "Indian",
-    "Gamelan", "Jazz", "Electronic", "Breakbeat", "Techno"
+    "Gamelan", "Electronic", "Breakbeat", "Techno"
 };
 
-// Groove template names
-const char* GROOVE_TEMPLATE_NAMES[7] = {
-    "Auto", "Straight", "Swing", "African", "Latin", "LaidBack", "Pushed"
-};
 
 // MUJI-inspired palette with better contrast between styles
-const NVGcolor STYLE_COLORS[10] = {
+static const NVGcolor STYLE_COLORS[9] = {
     nvgRGB(255, 120, 100),  // 0: West African - Warm coral
     nvgRGB(100, 200, 255),  // 1: Afro-Cuban - Sky blue
     nvgRGB(255, 200, 80),   // 2: Brazilian - Golden yellow
     nvgRGB(200, 100, 150),  // 3: Balkan - Deep rose
     nvgRGB(255, 150, 200),  // 4: Indian - Pink
     nvgRGB(150, 220, 180),  // 5: Gamelan - Mint green
-    nvgRGB(180, 150, 255),  // 6: Jazz - Lavender
-    nvgRGB(100, 220, 220),  // 7: Electronic - Cyan
-    nvgRGB(255, 180, 100),  // 8: Breakbeat - Orange
-    nvgRGB(220, 220, 220),  // 9: Techno - Silver gray
+    nvgRGB(100, 220, 220),  // 6: Electronic - Cyan
+    nvgRGB(255, 180, 100),  // 7: Breakbeat - Orange
+    nvgRGB(220, 220, 220),  // 8: Techno - Silver gray
 };
 
 // ============================================================================
 // Custom ParamQuantity for Style with names
 // ============================================================================
 
-struct StyleParamQuantity : ParamQuantity {
+struct UniversalRhythmStyleParamQuantity : ParamQuantity {
     std::string getDisplayValueString() override {
         int index = static_cast<int>(getValue());
-        if (index >= 0 && index < 10) {
+        if (index >= 0 && index < 9) {
             return STYLE_NAMES[index];
         }
         return ParamQuantity::getDisplayValueString();
     }
 };
 
+
+
 // ============================================================================
 // Helper Widgets (MADDY+ style)
 // ============================================================================
 
-// Forward declaration
+// MetaModule: titles, labels, lines and the white output area are printed on the PNG faceplate.
 struct UniversalRhythm;
 
-// Dynamic role title that changes color based on style
-// Dynamic style name display (shows current style name below Decay)
-// ============================================================================
-// Extended Drum Synth - 8 voices
-// ============================================================================
+namespace {
+// Dynamic style name display (shows current style name below the role title)
+struct URStyleNameDisplay : TransparentWidget {
+    UniversalRhythm* module = nullptr;
+    int roleIndex = 0;
+    float fontSize;
+
+    URStyleNameDisplay(Vec pos, Vec size, int roleIndex, float fontSize = 7.f) {
+        box.pos = pos;
+        box.size = size;
+        this->roleIndex = roleIndex;
+        this->fontSize = fontSize;
+    }
+
+    void draw(const DrawArgs &args) override;  // Implemented after UniversalRhythm definition
+};
+} // anonymous namespace
 
 namespace worldrhythm {
 
@@ -90,11 +101,13 @@ public:
         }
     }
 
-    void setVoiceParams(int voice, SynthMode mode, float freq, float decay) {
+    void setVoiceParams(int voice, SynthMode mode, float freq, float decay, float sweep = 0.f, float bend = 1.f) {
         if (voice < 0 || voice > 7) return;
         voices[voice].setMode(mode);
         voices[voice].setFreq(freq);
         voices[voice].setDecay(decay);
+        voices[voice].setSweep(sweep);
+        voices[voice].setBend(bend);
     }
 
     void triggerVoice(int voice, float velocity = 1.0f) {
@@ -115,6 +128,8 @@ struct ExtendedStylePreset {
         float freq;
         float decay;
         const char* name;
+        float sweep = 0.f;
+        float bend = 1.f;
     };
     VoicePreset voices[8];
 };
@@ -203,8 +218,8 @@ const ExtendedStylePreset EXTENDED_PRESETS[10] = {
     // Timeline: Hi-hat 6-12kHz, Foundation: 808 Kick 40-80Hz, Groove: Clap 1-3kHz, Lead: variable
     {{{SynthMode::NOISE, 9000.0f, 30.0f, "HiHat"},
       {SynthMode::NOISE, 12000.0f, 20.0f, "HiHat Ac"},
-      {SynthMode::SINE, 45.0f, 280.0f, "808 Kick"},
-      {SynthMode::SINE, 60.0f, 200.0f, "Kick 2"},
+      {SynthMode::SINE, 45.0f, 280.0f, "808 Kick", 120.f, 0.8f},
+      {SynthMode::SINE, 60.0f, 200.0f, "Kick 2", 80.f, 1.0f},
       {SynthMode::NOISE, 1500.0f, 70.0f, "Clap"},
       {SynthMode::NOISE, 2500.0f, 50.0f, "Snare"},
       {SynthMode::NOISE, 6000.0f, 150.0f, "Open HH"},
@@ -214,8 +229,8 @@ const ExtendedStylePreset EXTENDED_PRESETS[10] = {
     // Timeline: Hi-hat 6-12kHz, Foundation: Kick 40-80Hz (2-step), Groove: Snare 1-3kHz, Lead: breaks
     {{{SynthMode::NOISE, 8000.0f, 25.0f, "HiHat"},
       {SynthMode::NOISE, 10000.0f, 15.0f, "HiHat Ac"},
-      {SynthMode::SINE, 55.0f, 180.0f, "Kick"},
-      {SynthMode::SINE, 70.0f, 120.0f, "Kick Gho"},
+      {SynthMode::SINE, 55.0f, 180.0f, "Kick", 140.f, 1.0f},
+      {SynthMode::SINE, 70.0f, 120.0f, "Kick Gho", 60.f, 1.2f},
       {SynthMode::NOISE, 2500.0f, 80.0f, "Snare"},
       {SynthMode::NOISE, 2000.0f, 50.0f, "Snare Gh"},
       {SynthMode::NOISE, 4000.0f, 40.0f, "Ghost"},
@@ -225,8 +240,8 @@ const ExtendedStylePreset EXTENDED_PRESETS[10] = {
     // Timeline: Hi-hat 6-12kHz, Foundation: 909 Kick 40-60Hz, Groove: Clap 1-3kHz, Lead: minimal perc
     {{{SynthMode::NOISE, 10000.0f, 20.0f, "HiHat"},
       {SynthMode::NOISE, 12000.0f, 12.0f, "HiHat Ac"},
-      {SynthMode::SINE, 42.0f, 250.0f, "909 Kick"},
-      {SynthMode::SINE, 55.0f, 180.0f, "Kick Lay"},
+      {SynthMode::SINE, 42.0f, 250.0f, "909 Kick", 160.f, 1.2f},
+      {SynthMode::SINE, 55.0f, 180.0f, "Kick Lay", 100.f, 1.0f},
       {SynthMode::NOISE, 1800.0f, 55.0f, "Clap"},
       {SynthMode::NOISE, 3000.0f, 35.0f, "Rim"},
       {SynthMode::NOISE, 5000.0f, 80.0f, "Open HH"},
@@ -240,9 +255,11 @@ inline void applyRolePreset(ExtendedDrumSynth& synth, int role, int styleIndex) 
     const ExtendedStylePreset& preset = EXTENDED_PRESETS[styleIndex];
     int voiceBase = role * 2;
     synth.setVoiceParams(voiceBase, preset.voices[voiceBase].mode,
-                         preset.voices[voiceBase].freq, preset.voices[voiceBase].decay);
+                         preset.voices[voiceBase].freq, preset.voices[voiceBase].decay,
+                         preset.voices[voiceBase].sweep, preset.voices[voiceBase].bend);
     synth.setVoiceParams(voiceBase + 1, preset.voices[voiceBase + 1].mode,
-                         preset.voices[voiceBase + 1].freq, preset.voices[voiceBase + 1].decay);
+                         preset.voices[voiceBase + 1].freq, preset.voices[voiceBase + 1].decay,
+                         preset.voices[voiceBase + 1].sweep, preset.voices[voiceBase + 1].bend);
 }
 
 } // namespace worldrhythm
@@ -297,12 +314,12 @@ struct UniversalRhythm : Module {
         LEAD_DECAY_PARAM,
         // Global parameters
         VARIATION_PARAM,
-        HUMANIZE_PARAM,
+        HUMANIZE_PARAM,     // 2026-12-08 removed (slot kept for saves; not configured, never read)
         SWING_PARAM,
         REST_PARAM,
         // Fill parameter (combined probability + intensity)
         FILL_PARAM,
-        // Articulation parameter
+        // 2026-12-08 removed (slot kept for saves; not configured, never read)
         ARTICULATION_PARAM,
         // Ghost and Accent parameters
         GHOST_PARAM,
@@ -410,31 +427,57 @@ struct UniversalRhythm : Module {
         LIGHTS_LEN
     };
 
-    // Engines
+    // Engines (2026-12-08: humanize / rest / fill / articulation / llamada removed;
+    // rhythm generation and playback follow the AU, see URVcvPlayback.hpp)
     WorldRhythm::PatternGenerator patternGen;
-    WorldRhythm::HumanizeEngine humanize;
-    WorldRhythm::RestEngine restEngine;
-    WorldRhythm::FillGenerator fillGen;
-    WorldRhythm::ArticulationEngine articulationEngine;
     WorldRhythm::KotekanEngine kotekanEngine;
-    WorldRhythm::LlamadaEngine llamadaEngine;
     WorldRhythm::CrossRhythmEngine crossRhythmEngine;
     WorldRhythm::AsymmetricGroupingEngine asymmetricEngine;
     WorldRhythm::AmenBreakEngine amenBreakEngine;
     worldrhythm::ExtendedDrumSynth drumSynth;
+    bool drumSynthSampleRateSet = false;  // per instance (was a function-static shared by all instances)
 
-    // Pattern storage
-    MultiVoicePatterns patterns;           // Working patterns (with rest applied)
-    MultiVoicePatterns originalPatterns;   // Original patterns (before rest)
-    int roleLengths[4] = {16, 16, 16, 16};  // Per-role lengths
-    int currentSteps[4] = {0, 0, 0, 0};     // Per-role step counters
-    int currentBar = 0;
-    float appliedRest = 0.0f;              // Last applied rest amount
+    // Pattern storage: one bar per voice (base pattern before the phrase overlay)
+    MultiVoicePatterns patterns;
+    // GROOVE voice 3 (reyong, AU only voice; 2026-12-09): own generator (AU grooveVoice3Generator),
+    // internal synth only (no output jack): Mix L/R, GROOVE FREQ / DECAY / MIX apply.
+    WorldRhythm::PatternGenerator grooveVoice3Gen;
+    WorldRhythm::Pattern grooveVoice3{16};
+    worldrhythm::MinimalVoice grooveVoice3Synth;
+    float grooveVoice3BaseFreq = 0.0f;
+    float grooveVoice3BaseDecay = 0.0f;
+    int roleLengths[4] = {16, 16, 16, 16};  // Per-role steps in one bar (1...16)
+    int currentSteps[4] = {0, 0, 0, 0};     // Per-role current step (display)
+    int currentBar = 0;                     // Current bar in the 4-bar phrase (display)
+
+    // Phrase player (base snapshot, composed snapshot, fill seeds, clock position)
+    urvcv::VcvPhrasePlayer player;
+
+    // 2026-12-09 regeneration off the audio thread (AU split, see URVcvRegenWorker.hpp).
+    // Audio side: player (play / clock / step keys) and genReader; it only stores parameters
+    // into genStore. Worker side (genMutex held): patterns, roleLengths, last*, genPlayer
+    // (base / seeds / compose), genState; results go to the audio side through genChannel.
+    urvcv::VcvGenLock genMutex;   // MetaModule: spin flag instead of std::mutex
+    urvcv::VcvGenStore genStore;
+    urvcv::VcvWorkerState genState;
+    urvcv::VcvPhrasePlayer genPlayer;
+    urvcv::VcvPublished genScratch;
+    urvcv::VcvSeqlockChannel<urvcv::VcvPublished> genChannel;
+    urvcv::VcvSeqlockReader<urvcv::VcvPublished> genReader;
+    int playSel = -1;   // 0 = genReader.live->cur, 1 = ->next, -1 = choose again
 
     // Cached synth parameters for TUNE/DECAY modification
     float cachedFreqs[8] = {0};
     float cachedDecays[8] = {0};
+    float cachedSweeps[8] = {0};
+    float cachedBends[8] = {1,1,1,1,1,1,1,1};
     float currentFreqs[8] = {0};  // Actual frequencies after FREQ knob/CV modulation (for Pitch CV output)
+
+    // MetaModule: pow / log2 results kept while their input does not change
+    float freqMultAmount[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float freqMultCache[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float pitchCvFreq[8] = {0};
+    float pitchCvCache[8] = {0};
 
     // Triggers and pulses
     dsp::SchmittTrigger clockTrigger;
@@ -442,18 +485,6 @@ struct UniversalRhythm : Module {
     dsp::SchmittTrigger resetButtonTrigger;
     dsp::SchmittTrigger regenerateTrigger;
     dsp::SchmittTrigger regenerateButtonTrigger;
-    dsp::SchmittTrigger fillTrigger;
-
-    // Fill state
-    bool fillActive = false;
-    int fillStepsRemaining = 0;
-    MultiVoicePatterns fillPatterns;  // Temporary fill patterns
-    WorldRhythm::FillType currentFillType = WorldRhythm::FillType::NONE;
-
-    // Fill pre-determination (decided at bar start, triggered at fillStartStep)
-    bool nextBarHasFill = false;
-    int fillStartStep = 0;
-    int fillLengthStepsPlanned = 0;
 
     dsp::PulseGenerator gatePulses[8];
     dsp::PulseGenerator accentPulses[8];
@@ -463,36 +494,37 @@ struct UniversalRhythm : Module {
     float currentVelocities[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     bool currentAccents[8] = {false, false, false, false, false, false, false, false};
 
-    // Global step counter for bar tracking (moved from static to member for proper reset)
-    int globalStep = 0;
-
     // PPQN setting (1, 2, or 4 pulses per quarter note)
     // 4 PPQN = 16th note clock (default), 2 PPQN = 8th note clock, 1 PPQN = quarter note clock
     int ppqn = 4;
-    int ppqnCounter = 0;  // Counter for clock division
 
-    // Flam/Drag delayed trigger support
-    static constexpr int MAX_DELAYED_TRIGGERS = 64;
-    struct DelayedTrigger {
-        float samplesRemaining = 0;
-        int voice = -1;
-        float velocity = 0;
-        bool isAccent = false;
-        int role = 0;           // Role index for articulation profile
-        bool isStrongBeat = false;  // For articulation selection
-        bool isSubNote = false;     // True for articulation sub-notes (no further articulation needed)
-    };
-    DelayedTrigger delayedTriggers[MAX_DELAYED_TRIGGERS];
-    int delayedTriggerCount = 0;
+    // Random Exclusive: roles excluded from cmd+R randomization
+    // 0=Timeline, 1=Foundation, 2=Groove, 3=Lead
+    bool randomExclude[4] = {false, false, false, false};
+
+    // Cache of role params for restoring after randomize (5 params per role)
+    float cachedRoleParams[4][5] = {{0}};
 
     // Change detection (per role)
     int lastStyles[4] = {-1, -1, -1, -1};
+    // 2026-12-09 style whose drum sound is applied to each role (AU URSoundCache.style,
+    // UniversalRhythmAU.mm URApplySound: compared every block with the stored style, so a
+    // patch / preset / undo load that restores lastStyles still re-applies the sound).
+    int soundStyles[4] = {-1, -1, -1, -1};
     float lastDensities[4] = {-1.f, -1.f, -1.f, -1.f};
     int lastLengths[4] = {-1, -1, -1, -1};
+    // AU UniversalRhythmAU.mm fullGeneratePending: a save without a valid pattern
+    // regenerates every role from the restored parameters on the next process().
+    bool loadRegenPending = false;
     float lastVariation = -1.0f;
     float lastRoleFreqs[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float lastRoleDecays[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     float lastSwing = 0.5f;
+
+    // CV display modulation values
+    // [role][cvType]: 0=Style, 1=Density, 2=Freq, 3=Decay
+    float roleCvMod[4][4] = {{0.0f}};
+    float restCvMod = 0.0f;
 
     // External audio VCA envelopes (per voice)
     struct VCAEnvelope {
@@ -527,23 +559,151 @@ struct UniversalRhythm : Module {
     VCAEnvelope externalVCA[8];  // One VCA per voice for external audio gating
     float currentMix[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // Current mix value per role (0=internal, 1=external)
 
+    // Velocity Envelope for CV output (MADDY+ style AD envelope)
+    struct VelocityEnvelope {
+        enum Phase { IDLE, ATTACK, DECAY };
+        Phase phase = IDLE;
+        float output = 0.0f;
+        float phaseTime = 0.0f;
+        float peakVoltage = 0.0f;  // Set by velocity (0-10V)
+        float attackTime = 0.0003f;  // Fixed 0.3ms attack
+        float currentDecayTime = 1.0f;
+        float curve = -0.95f;  // Fixed curve for percussion-style fast decay
+
+        float applyCurve(float x, float curvature) {
+            x = clamp(x, 0.0f, 1.0f);
+            if (curvature == 0.0f) return x;
+            float k = curvature;
+            float abs_x = std::abs(x);
+            float denominator = k - 2.0f * k * abs_x + 1.0f;
+            if (std::abs(denominator) < 1e-6f) return x;
+            return (x - k * x) / denominator;
+        }
+
+        void trigger(float decayParam, float sampleRate, float velocity) {
+            // decayParam: 0-1 range (converted from UniversalRhythm's 0.2-2.0)
+            // velocity: 0-1 range
+            peakVoltage = velocity * 8.0f;
+            phase = ATTACK;
+            phaseTime = 0.0f;
+
+            // Decay time calculation (curve is fixed at -0.8)
+            float sqrtDecay = std::pow(decayParam, 0.33f);
+            float mappedDecay = rescale(sqrtDecay, 0.0f, 1.0f, 0.0f, 0.8f);
+            currentDecayTime = std::pow(10.0f, (mappedDecay - 0.8f) * 5.0f);
+            currentDecayTime = std::max(0.01f, currentDecayTime);
+        }
+
+        float process(float sampleTime) {
+            switch (phase) {
+                case IDLE:
+                    output = 0.0f;
+                    break;
+
+                case ATTACK:
+                    phaseTime += sampleTime;
+                    if (phaseTime >= attackTime) {
+                        phase = DECAY;
+                        phaseTime = 0.0f;
+                        output = 1.0f;
+                    } else {
+                        float t = phaseTime / attackTime;
+                        output = applyCurve(t, curve);
+                    }
+                    break;
+
+                case DECAY:
+                    phaseTime += sampleTime;
+                    if (phaseTime >= currentDecayTime) {
+                        output = 0.0f;
+                        phase = IDLE;
+                        phaseTime = 0.0f;
+                    } else {
+                        float t = phaseTime / currentDecayTime;
+                        output = 1.0f - applyCurve(t, curve);
+                    }
+                    break;
+            }
+
+            output = clamp(output, 0.0f, 1.0f);
+            return output * peakVoltage;
+        }
+    };
+
+    VelocityEnvelope velocityEnv[8];  // One envelope per voice for Velocity CV output
+
+    // ------------------------------------------------------------------
+    // 2026-12-08 save migration. A save without "urSaveVersion" in its data is an
+    // old save: STYLE 0-5 unchanged, 6 (jazz) -> 0, 7/8/9 -> 6/7/8; LENGTH above 16 -> 16.
+    // The raw saved values are read before Rack clamps them to the new ranges.
+    // ------------------------------------------------------------------
+    bool loadingOldSave = false;
+
+    // MetaModule load order (firmware patch_player_load.cc / Module.cpp): dataFromJson() first, then
+    // either paramsFromJson() with raw values (preset) or set_param() with every knob as 0..1 of
+    // its range (patch file). dataFromJson() sets loadingOldSave; the first process() clears it.
+    // Knob values of an old patch are read back with the old ranges STYLE 0..9, LENGTH 4..32
+    // before the same migration as paramsFromJson().
+    void set_param(int id, float val) override {
+        if (loadingOldSave) {
+            for (int r = 0; r < 4; r++) {
+                if (id == TIMELINE_STYLE_PARAM + r * 5) {
+                    params[id].setValue((float)urvcv::migrateOldStyle((int)std::round(clamp(val, 0.0f, 1.0f) * 9.0f)));
+                    return;
+                }
+                if (id == TIMELINE_LENGTH_PARAM + r * 5) {
+                    params[id].setValue(clamp(std::round(4.0f + clamp(val, 0.0f, 1.0f) * 28.0f),
+                                              (float)UR_MIN_LENGTH, (float)UR_MAX_LENGTH));
+                    return;
+                }
+            }
+        }
+        Module::set_param(id, val);
+    }
+
+    void paramsFromJson(json_t* rootJ) override {
+        Module::paramsFromJson(rootJ);
+        if (!loadingOldSave || !json_is_array(rootJ)) return;
+        size_t i = 0;
+        json_t* paramJ = nullptr;
+        json_array_foreach(rootJ, i, paramJ) {
+            json_t* idJ = json_object_get(paramJ, "id");
+            int id = idJ ? (int)json_integer_value(idJ) : (int)i;
+            json_t* valueJ = json_object_get(paramJ, "value");
+            if (!valueJ || id < 0) continue;
+            float raw = (float)json_number_value(valueJ);
+            for (int r = 0; r < 4; r++) {
+                if (id == TIMELINE_STYLE_PARAM + r * 5) {
+                    params[id].setValue((float)urvcv::migrateOldStyle((int)std::round(raw)));
+                } else if (id == TIMELINE_LENGTH_PARAM + r * 5) {
+                    params[id].setValue(clamp(std::round(raw), (float)UR_MIN_LENGTH, (float)UR_MAX_LENGTH));
+                }
+            }
+        }
+    }
+
     UniversalRhythm() {
         config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
 
         // Per-role parameters
         const char* roleNames[4] = {"Timeline", "Foundation", "Groove", "Lead"};
+        const float kUrPresetDensity[4] = {0.45f, 0.10f, 0.40f, 0.25f};
         for (int r = 0; r < 4; r++) {
             int baseParam = r * 5;  // STYLE, DENSITY, LENGTH, FREQ, DECAY per role
-            configParam<StyleParamQuantity>(TIMELINE_STYLE_PARAM + baseParam, 0.0f, 9.0f, 0.0f,
+            configParam<UniversalRhythmStyleParamQuantity>(TIMELINE_STYLE_PARAM + baseParam, 0.0f, 8.0f, 0.0f,
                         std::string(roleNames[r]) + " Style");
             getParamQuantity(TIMELINE_STYLE_PARAM + baseParam)->snapEnabled = true;
 
             configParam(TIMELINE_DENSITY_PARAM + baseParam, 0.0f, 0.9f,
-                        r == 1 ? 0.2f : (r == 0 ? 0.4f : 0.5f),  // Foundation sparser
+                        0.0f,  // = AU DENSITY default / reset value (URAUCore.hpp defaultParamValue)
                         std::string(roleNames[r]) + " Density", "%", 0.0f, 100.0f);
+            // New-module initial density = AU new preset (URAUCore.hpp kPresetRoleDensity).
+            // Model::createModule only constructs the module (no reset afterwards).
+            params[TIMELINE_DENSITY_PARAM + baseParam].setValue(kUrPresetDensity[r]);
 
-            configParam(TIMELINE_LENGTH_PARAM + baseParam, 4.0f, 32.0f, 16.0f,
-                        std::string(roleNames[r]) + " Length");
+            // 2026-12-08: LENGTH = one bar cut into N steps (1...16)
+            configParam(TIMELINE_LENGTH_PARAM + baseParam, 1.0f, 16.0f, 16.0f,
+                        std::string(roleNames[r]) + " Length", " steps/bar");
             getParamQuantity(TIMELINE_LENGTH_PARAM + baseParam)->snapEnabled = true;
 
             configParam(TIMELINE_FREQ_PARAM + baseParam, -1.0f, 1.0f, 0.0f,
@@ -560,31 +720,28 @@ struct UniversalRhythm : Module {
         }
 
         // Global parameters
-        configParam(VARIATION_PARAM, 0.0f, 1.0f, 0.3f, "Variation", "%", 0.0f, 100.0f);
-        configParam(HUMANIZE_PARAM, 0.0f, 1.0f, 0.5f, "Humanize", "%", 0.0f, 100.0f);
+        configParam(VARIATION_PARAM, 0.0f, 1.0f, 0.0f, "Variation", "%", 0.0f, 100.0f);
         configParam(SWING_PARAM, 0.0f, 1.0f, 0.5f, "Swing", "%", 0.0f, 100.0f);
         configParam(REST_PARAM, 0.0f, 1.0f, 0.0f, "Rest", "%", 0.0f, 100.0f);
 
         // Fill parameters
-        configParam(FILL_PARAM, 0.0f, 1.0f, 0.3f, "Fill", "%", 0.0f, 100.0f);  // Combined probability + intensity
-
-        // Articulation and Groove parameters
-        configParam(ARTICULATION_PARAM, 0.0f, 1.0f, 0.0f, "Articulation", "%", 0.0f, 100.0f);
+        configParam(FILL_PARAM, 0.0f, 1.0f, 0.5f, "Fill", "%", 0.0f, 100.0f);  // = AU phraseFill (global FILL) default 0.5
 
         // Ghost and Accent parameters
         configParam(GHOST_PARAM, 0.0f, 1.0f, 0.0f, "Ghost Notes", "%", 0.0f, 100.0f);
         configParam(ACCENT_PROB_PARAM, 0.0f, 1.0f, 0.0f, "Accent", "%", 0.0f, 100.0f);
-        configParam(SPREAD_PARAM, 0.0f, 1.0f, 0.5f, "Spread", "%", 0.0f, 100.0f);
+        configParam(SPREAD_PARAM, 0.0f, 1.0f, 1.0f, "Spread", "%", 0.0f, 100.0f);
 
         // Regenerate button
-        configParam(REGENERATE_PARAM, 0.0f, 1.0f, 0.0f, "Regenerate");
+        configParam(REGENERATE_PARAM, 0.0f, 1.0f, 0.0f, "Regenerate")->randomizeEnabled = false;
 
         // Reset button
-        configParam(RESET_BUTTON_PARAM, 0.0f, 1.0f, 0.0f, "Reset");
+        configParam(RESET_BUTTON_PARAM, 0.0f, 1.0f, 0.0f, "Reset")->randomizeEnabled = false;
 
         // Mix parameters (per-role: 0=internal synth, 1=external audio)
+        // Excluded from Randomize: random MIX can silence the internal drums.
         for (int r = 0; r < 4; r++) {
-            configParam(TIMELINE_MIX_PARAM + r, 0.0f, 1.0f, 0.0f, std::string(roleNames[r]) + " Mix (Int/Ext)", "%", 0.0f, 100.0f);
+            configParam(TIMELINE_MIX_PARAM + r, 0.0f, 1.0f, 0.0f, std::string(roleNames[r]) + " Mix (Int/Ext)", "%", 0.0f, 100.0f)->randomizeEnabled = false;
         }
 
         // Note: TUNE_PARAM and DECAY_PARAM removed - now per-role
@@ -594,7 +751,7 @@ struct UniversalRhythm : Module {
         configInput(RESET_INPUT, "Reset");
         configInput(REGENERATE_INPUT, "Regenerate");
         configInput(REST_CV_INPUT, "Rest CV");
-        configInput(FILL_INPUT, "Fill Trigger");
+        // FILL_INPUT: no jack, no function (enum kept for patch compatibility).
 
         for (int r = 0; r < 4; r++) {
             configInput(TIMELINE_STYLE_CV_INPUT + r * 4, std::string(roleNames[r]) + " Style CV");
@@ -628,22 +785,29 @@ struct UniversalRhythm : Module {
         }
 
         // Initialize
+        {
+            // Overlay knobs as created (the audio side replaces them, CV included).
+            const float ov[5] = {params[VARIATION_PARAM].getValue(), params[REST_PARAM].getValue(),
+                                 params[GHOST_PARAM].getValue(), params[ACCENT_PROB_PARAM].getValue(),
+                                 params[FILL_PARAM].getValue()};
+            genStore.setOverlay(ov);
+        }
         regenerateAllPatterns();
+        // 2026-12-09 worker (MetaModule: AsyncThread): regeneration / recompose every 50 ms (AU generateTimerTick).
+        genThread.start(this);
+    }
+
+    ~UniversalRhythm() {
+        genThread.stop();   // join before any member the worker uses is destroyed
     }
 
     void onSampleRateChange() override {
         drumSynth.setSampleRate(APP->engine->getSampleRate());
+        grooveVoice3Synth.setSampleRate(APP->engine->getSampleRate());
     }
 
     void onReset() override {
-        for (int i = 0; i < 4; i++) {
-            currentSteps[i] = 0;
-        }
-        currentBar = 0;
-        globalStep = 0;  // Reset global step counter
-        ppqnCounter = 0;  // Reset PPQN counter
-        fillActive = false;
-        fillStepsRemaining = 0;
+        resetSteps();
         regenerateAllPatterns();
     }
 
@@ -653,13 +817,7 @@ struct UniversalRhythm : Module {
             currentSteps[i] = 0;
         }
         currentBar = 0;
-        globalStep = 0;  // Reset global step counter for fill timing
-        ppqnCounter = 0;
-        fillActive = false;
-        fillStepsRemaining = 0;
-        nextBarHasFill = false;
-        fillStartStep = 0;
-        fillLengthStepsPlanned = 0;
+        player.reset();
     }
 
     // Apply per-role FREQ and DECAY to voices (with CV modulation)
@@ -680,7 +838,11 @@ struct UniversalRhythm : Module {
             }
 
             // Calculate frequency multiplier
-            float freqMult = std::pow(2.0f, freqAmount);
+            if (freqAmount != freqMultAmount[role]) {   // MetaModule: same value, computed on change only
+                freqMultAmount[role] = freqAmount;
+                freqMultCache[role] = std::pow(2.0f, freqAmount);
+            }
+            float freqMult = freqMultCache[role];
 
             int voiceBase = role * 2;
             for (int v = 0; v < 2; v++) {
@@ -689,12 +851,20 @@ struct UniversalRhythm : Module {
                     float newFreq = cachedFreqs[voiceIdx] * freqMult;
                     float newDecay = cachedDecays[voiceIdx] * decayMult;
                     currentFreqs[voiceIdx] = newFreq;  // Store for Pitch CV output
-                    int styleIndex = lastStyles[role];
+                    // audio side: the style whose sound is applied (lastStyles is worker data)
+                    int styleIndex = (soundStyles[role] >= 0)
+                        ? urvcv::ur_style_internal_index(soundStyles[role]) : -1;
                     if (styleIndex >= 0 && styleIndex <= 9) {
                         const worldrhythm::ExtendedStylePreset& preset = worldrhythm::EXTENDED_PRESETS[styleIndex];
-                        drumSynth.setVoiceParams(voiceIdx, preset.voices[voiceIdx].mode, newFreq, newDecay);
+                        drumSynth.setVoiceParams(voiceIdx, preset.voices[voiceIdx].mode, newFreq, newDecay,
+                                                 cachedSweeps[voiceIdx], cachedBends[voiceIdx]);
                     }
                 }
+            }
+            // GROOVE voice 3 follows the GROOVE FREQ / DECAY like voices 1-2.
+            if (role == 2 && grooveVoice3BaseFreq > 0.0f) {
+                grooveVoice3Synth.setFreq(grooveVoice3BaseFreq * freqMult);
+                grooveVoice3Synth.setDecay(grooveVoice3BaseDecay * decayMult);
             }
 
             lastRoleFreqs[role] = freqAmount;
@@ -702,744 +872,239 @@ struct UniversalRhythm : Module {
         }
     }
 
-    void regenerateAllPatternsInterlocked() {
-        // Get parameters
-        float variation = params[VARIATION_PARAM].getValue();
-        float restAmount = params[REST_PARAM].getValue();
-        if (inputs[REST_CV_INPUT].isConnected()) {
-            restAmount += inputs[REST_CV_INPUT].getVoltage() * 0.1f;
-            restAmount = clamp(restAmount, 0.0f, 1.0f);
-        }
-        float humanizeAmount = params[HUMANIZE_PARAM].getValue();
-        float swingAmount = params[SWING_PARAM].getValue();
-
-        // Use Timeline's style for the interlock config (main style)
-        int mainStyleIndex = static_cast<int>(params[TIMELINE_STYLE_PARAM].getValue());
-        mainStyleIndex = clamp(mainStyleIndex, 0, WorldRhythm::NUM_STYLES - 1);
-        const WorldRhythm::StyleProfile& mainStyle = *WorldRhythm::STYLES[mainStyleIndex];
-
-        // Get style-specific interlock configuration
-        WorldRhythm::PatternGenerator::InterlockConfig config =
-            WorldRhythm::PatternGenerator::getStyleInterlockConfig(mainStyleIndex);
-
-        // Get the length from Timeline (use as base for interlocked generation)
-        int baseLength = static_cast<int>(params[TIMELINE_LENGTH_PARAM].getValue());
-        float baseDensity = params[TIMELINE_DENSITY_PARAM].getValue();
-
-        // Generate all 4 roles with proper interlock relationships
-        WorldRhythm::PatternGenerator::RolePatterns interlocked =
-            patternGen.generateInterlocked(mainStyle, baseLength, baseDensity, variation, config);
-
-        // Store primary patterns (voice 0, 2, 4, 6)
-        patterns.patterns[0] = interlocked.timeline;
-        patterns.patterns[2] = interlocked.foundation;
-        patterns.patterns[4] = interlocked.groove;
-        patterns.patterns[6] = interlocked.lead;
-
-        // Now generate per-role with individual settings and secondary voices
-        for (int r = 0; r < 4; r++) {
-            int baseParam = r * 5;
-            float styleCV = 0.0f;
-            if (inputs[TIMELINE_STYLE_CV_INPUT + r * 4].isConnected()) {
-                styleCV = inputs[TIMELINE_STYLE_CV_INPUT + r * 4].getVoltage();
-            }
-            int styleIndex = static_cast<int>(params[TIMELINE_STYLE_PARAM + baseParam].getValue() + styleCV);
-            styleIndex = clamp(styleIndex, 0, WorldRhythm::NUM_STYLES - 1);
-
-            float density = params[TIMELINE_DENSITY_PARAM + baseParam].getValue();
-            int length = static_cast<int>(params[TIMELINE_LENGTH_PARAM + baseParam].getValue());
-            roleLengths[r] = length;
-
-            const WorldRhythm::StyleProfile& style = *WorldRhythm::STYLES[styleIndex];
-            WorldRhythm::Role roleType = static_cast<WorldRhythm::Role>(r);
-
-            // CRITICAL: If density is 0, force empty patterns for this role (complete silence)
-            if (density < 0.01f) {
-                patterns.patterns[r * 2] = WorldRhythm::Pattern(length);
-                patterns.patterns[r * 2 + 1] = WorldRhythm::Pattern(length);
-                // Skip all further processing for this role
-                roleLengths[r] = length;
-                lastStyles[r] = styleIndex;
-                lastDensities[r] = density;
-                lastLengths[r] = length;
-                continue;
-            }
-
-            // If this role has different length/density than base, regenerate primary
-            if (length != baseLength || std::abs(density - baseDensity) > 0.05f || styleIndex != mainStyleIndex) {
-                patterns.patterns[r * 2] = patternGen.generate(roleType, style, length, density, variation);
-            }
-
-            // Generate secondary pattern (complementary to primary)
-            // For Gamelan style (5), use KotekanEngine for proper interlocking
-            if (styleIndex == 5 && (r == 2 || r == 3)) {  // Gamelan Groove or Lead
-                WorldRhythm::KotekanType kotekanType = kotekanEngine.getRecommendedType(styleIndex);
-                kotekanEngine.setType(kotekanType);
-                kotekanEngine.setIntensity(1.0f);
-
-                WorldRhythm::KotekanPair kotekan = kotekanEngine.generate(length, 0.8f, density);
-                patterns.patterns[r * 2] = kotekan.polos;
-                patterns.patterns[r * 2 + 1] = kotekan.sangsih;
-            }
-            // For Breakbeat style (8), use AmenBreakEngine for authentic break patterns
-            else if (styleIndex == 8) {
-                if (r == 1) {  // Foundation = Kick
-                    patterns.patterns[r * 2] = amenBreakEngine.generateKick(length, density);
-                    patterns.patterns[r * 2 + 1] = amenBreakEngine.generateKick(length, density * 0.7f);
-                } else if (r == 2) {  // Groove = Snare
-                    patterns.patterns[r * 2] = amenBreakEngine.generateSnare(length, density);
-                    patterns.patterns[r * 2 + 1] = amenBreakEngine.generateSnare(length, density * 0.6f);
-                } else if (r == 3) {  // Lead = Hihat + chops
-                    float chopIntensity = variation;
-                    patterns.patterns[r * 2] = amenBreakEngine.generateRandomChop(length, density, chopIntensity);
-                    patterns.patterns[r * 2 + 1] = amenBreakEngine.generateHihat(length, density * 0.8f);
-                } else {
-                    // Timeline uses standard generation
-                    patterns.patterns[r * 2 + 1] = patternGen.generateWithInterlock(
-                        roleType, style, length, density * 0.5f, variation + 0.2f,
-                        patterns.patterns[r * 2]);
-                }
-            }
-            else {
-                patterns.patterns[r * 2 + 1] = patternGen.generateWithInterlock(
-                    roleType, style, length, density * 0.5f, variation + 0.2f,
-                    patterns.patterns[r * 2]);
-            }
-
-            // Apply CrossRhythmEngine for African/Cuban/Brazilian styles (0, 1, 2)
-            // Creates 3:2 polyrhythmic feel between roles
-            if ((styleIndex == 0 || styleIndex == 1 || styleIndex == 2) && r == 2) {
-                // Apply 3:2 cross-rhythm overlay to Groove role
-                WorldRhythm::CrossRhythmType crType = crossRhythmEngine.getStyleCrossRhythm(styleIndex);
-                float crIntensity = crossRhythmEngine.getStyleCrossRhythmIntensity(styleIndex);
-                crossRhythmEngine.applyCrossRhythmOverlay(patterns.patterns[r * 2], crType, crIntensity, 0.6f);
-                crossRhythmEngine.applyCrossRhythmOverlay(patterns.patterns[r * 2 + 1], crType, crIntensity * 0.7f, 0.4f);
-            }
-
-            // Apply AsymmetricGroupingEngine for Balkan (3) and Indian (4) styles
-            // Balkan: 2+2+3 grouping, Indian: 2+3+2 grouping (Carnatic-style asymmetric)
-            if (styleIndex == 3 || styleIndex == 4) {
-                WorldRhythm::GroupingType groupType = WorldRhythm::AsymmetricGroupingEngine::getStyleDefaultGrouping(styleIndex);
-                asymmetricEngine.setGroupingType(groupType);
-                // Indian uses lighter intensity to maintain tala feel without overpowering
-                float intensity = (styleIndex == 3) ? 0.8f : 0.6f;
-                float secondaryIntensity = (styleIndex == 3) ? 0.6f : 0.45f;
-                asymmetricEngine.applyToPattern(patterns.patterns[r * 2], intensity);
-                asymmetricEngine.applyToPattern(patterns.patterns[r * 2 + 1], secondaryIntensity);
-            }
-
-            // Apply humanization with swing
-            if (humanizeAmount > 0.01f) {
-                humanize.setStyle(styleIndex);
-                humanize.setSwing(swingAmount);  // Apply swing parameter
-                humanize.setGrooveForStyle(styleIndex);  // Auto groove based on style
-                humanize.humanizePattern(patterns.patterns[r * 2], roleType, currentBar, 4);
-                humanize.humanizePattern(patterns.patterns[r * 2 + 1], roleType, currentBar, 4);
-            }
-
-            // Generate accents with adjustable probability
-            // Generate base accents from style
-            patternGen.generateAccents(patterns.patterns[r * 2], roleType, style);
-            patternGen.generateAccents(patterns.patterns[r * 2 + 1], roleType, style);
-
-            // Add extra accents based on ACCENT_PARAM (0=none, 1=all onsets become accents)
-            float accentAmount = params[ACCENT_PROB_PARAM].getValue();
-            if (accentAmount > 0.01f) {
-                for (int i = 0; i < patterns.patterns[r * 2].length; i++) {
-                    // Only add accents to existing onsets that aren't already accented
-                    if (patterns.patterns[r * 2].hasOnsetAt(i) && !patterns.patterns[r * 2].accents[i]) {
-                        // Prioritize strong beats (positions 0, 4, 8, 12 in 16-step)
-                        bool isStrongBeat = (i % 4 == 0);
-                        float prob = isStrongBeat ? accentAmount : accentAmount * 0.5f;
-                        if ((float)rand() / RAND_MAX < prob) {
-                            patterns.patterns[r * 2].accents[i] = true;
-                        }
-                    }
-                    if (patterns.patterns[r * 2 + 1].hasOnsetAt(i) && !patterns.patterns[r * 2 + 1].accents[i]) {
-                        bool isStrongBeat = (i % 4 == 0);
-                        float prob = isStrongBeat ? accentAmount : accentAmount * 0.5f;
-                        if ((float)rand() / RAND_MAX < prob) {
-                            patterns.patterns[r * 2 + 1].accents[i] = true;
-                        }
-                    }
-                }
-            }
-
-            // Add ghost notes based on GHOST_PARAM (all roles with role-specific multipliers)
-            float ghostAmount = params[GHOST_PARAM].getValue();
-            if (ghostAmount > 0.01f) {
-                float roleMultiplier = (r == 2 || r == 3) ? 1.0f : 0.5f;  // More for Groove/Lead
-                patternGen.addGhostNotes(patterns.patterns[r * 2], style, ghostAmount * roleMultiplier);
-                patternGen.addGhostNotes(patterns.patterns[r * 2 + 1], style, ghostAmount * roleMultiplier * 0.8f);
-            }
-
-            // Save original patterns (before rest) for on-the-fly rest adjustment
-            originalPatterns.patterns[r * 2] = patterns.patterns[r * 2];
-            originalPatterns.patterns[r * 2 + 1] = patterns.patterns[r * 2 + 1];
-
-            // Apply RestEngine (position-weighted rest)
-            if (restAmount > 0.01f) {
-                restEngine.setStyle(styleIndex);
-                restEngine.applyRest(patterns.patterns[r * 2], roleType, restAmount);
-                restEngine.applyRest(patterns.patterns[r * 2 + 1], roleType, restAmount);
-            }
-
-            // Apply and cache synth preset for this role
-            const worldrhythm::ExtendedStylePreset& preset = worldrhythm::EXTENDED_PRESETS[styleIndex];
-            int voiceBase = r * 2;
-            cachedFreqs[voiceBase] = preset.voices[voiceBase].freq;
-            cachedFreqs[voiceBase + 1] = preset.voices[voiceBase + 1].freq;
-            cachedDecays[voiceBase] = preset.voices[voiceBase].decay;
-            cachedDecays[voiceBase + 1] = preset.voices[voiceBase + 1].decay;
-            worldrhythm::applyRolePreset(drumSynth, r, styleIndex);
-
-            // Update tracking
-            lastStyles[r] = styleIndex;
-            lastDensities[r] = density;
-            lastLengths[r] = length;
-        }
-
-        // Apply TUNE/DECAY modifiers
-        applySynthModifiers();
-
-        lastVariation = variation;
-        lastSwing = swingAmount;
+    // ------------------------------------------------------------------
+    // 2026-12-08: rhythm generation and playback follow the MADZINE AU Bundle
+    // Universal Rhythm AU (see URVcvPlayback.hpp for the sources of every rule).
+    // Style params hold the public index 0...8 (no jazz); every WorldRhythm table
+    // uses ur_style_internal_index().
+    // ------------------------------------------------------------------
+    urvcv::VcvGenerator makeGenerator() {
+        return urvcv::VcvGenerator{patternGen, kotekanEngine, crossRhythmEngine,
+                                   asymmetricEngine, amenBreakEngine, patterns.patterns,
+                                   &grooveVoice3Gen, &grooveVoice3};
     }
 
-    void regenerateRolePattern(int role) {
-        int baseParam = role * 5;
+    // Public style index (0...8) including the style CV.
+    int readRoleStyle(int role) {
         float styleCV = 0.0f;
         if (inputs[TIMELINE_STYLE_CV_INPUT + role * 4].isConnected()) {
             styleCV = inputs[TIMELINE_STYLE_CV_INPUT + role * 4].getVoltage();
         }
-        int styleIndex = static_cast<int>(params[TIMELINE_STYLE_PARAM + baseParam].getValue() + styleCV);
-        styleIndex = clamp(styleIndex, 0, WorldRhythm::NUM_STYLES - 1);
+        int styleIndex = static_cast<int>(params[TIMELINE_STYLE_PARAM + role * 5].getValue() + styleCV);
+        return clamp(styleIndex, 0, UR_NUM_STYLES - 1);
+    }
 
-        // Read density with CV modulation
-        float densityCV = 0.0f;
-        if (inputs[TIMELINE_DENSITY_CV_INPUT + role * 4].isConnected()) {
-            densityCV = inputs[TIMELINE_DENSITY_CV_INPUT + role * 4].getVoltage() * 0.1f;
-        }
-        float density = clamp(params[TIMELINE_DENSITY_PARAM + baseParam].getValue() + densityCV, 0.0f, 0.9f);
-        int length = static_cast<int>(params[TIMELINE_LENGTH_PARAM + baseParam].getValue());
+    // LENGTH = steps in one bar (1...16).
+    int readRoleLength(int role) {
+        int length = static_cast<int>(std::round(params[TIMELINE_LENGTH_PARAM + role * 5].getValue()));
+        return clamp(length, UR_MIN_LENGTH, UR_MAX_LENGTH);
+    }
 
-        // CRITICAL: If density is 0, force empty patterns and skip all processing
-        if (density < 0.01f) {
-            patterns.patterns[role * 2] = WorldRhythm::Pattern(length);
-            patterns.patterns[role * 2 + 1] = WorldRhythm::Pattern(length);
-            roleLengths[role] = length;
-            lastStyles[role] = styleIndex;
-            lastDensities[role] = density;
-            lastLengths[role] = length;
-            // Cache synth preset
-            const worldrhythm::ExtendedStylePreset& preset = worldrhythm::EXTENDED_PRESETS[styleIndex];
-            int voiceBase = role * 2;
-            cachedFreqs[voiceBase] = preset.voices[voiceBase].freq;
-            cachedFreqs[voiceBase + 1] = preset.voices[voiceBase + 1].freq;
-            cachedDecays[voiceBase] = preset.voices[voiceBase].decay;
-            cachedDecays[voiceBase + 1] = preset.voices[voiceBase + 1].decay;
-            worldrhythm::applyRolePreset(drumSynth, role, styleIndex);
-            return;
-        }
+    float timelineStyleSwing() {
+        int pub = (lastStyles[0] >= 0) ? lastStyles[0] : 0;
+        return WorldRhythm::STYLES[urvcv::ur_style_internal_index(pub)]->swing;
+    }
 
-        float variation = params[VARIATION_PARAM].getValue();
-        float restAmount = params[REST_PARAM].getValue();
-        if (inputs[REST_CV_INPUT].isConnected()) {
-            restAmount += inputs[REST_CV_INPUT].getVoltage() * 0.1f;
-            restAmount = clamp(restAmount, 0.0f, 1.0f);
-        }
-        float humanizeAmount = params[HUMANIZE_PARAM].getValue();
-        float swingAmount = params[SWING_PARAM].getValue();
-
-        roleLengths[role] = length;
-
-        const WorldRhythm::StyleProfile& style = *WorldRhythm::STYLES[styleIndex];
-        WorldRhythm::Role roleType = static_cast<WorldRhythm::Role>(role);
-
-        // Generate with interlock against other roles if available
-        if (role == WorldRhythm::TIMELINE) {
-            patterns.patterns[role * 2] = patternGen.generate(roleType, style, length, density, variation);
-        } else if (role == WorldRhythm::FOUNDATION) {
-            // Foundation avoids Timeline
-            WorldRhythm::PatternGenerator::InterlockConfig config =
-                WorldRhythm::PatternGenerator::getStyleInterlockConfig(styleIndex);
-            if (config.avoidFoundationOnTimeline) {
-                patterns.patterns[role * 2] = patternGen.generateFoundationWithInterlock(
-                    style, length, density, variation, patterns.patterns[0], config.avoidanceStrength);
-            } else {
-                patterns.patterns[role * 2] = patternGen.generateFoundation(style, length, density, variation);
-            }
-        } else if (role == WorldRhythm::GROOVE) {
-            // Groove complements Foundation
-            WorldRhythm::PatternGenerator::InterlockConfig config =
-                WorldRhythm::PatternGenerator::getStyleInterlockConfig(styleIndex);
-            if (config.grooveComplementsFoundation) {
-                patterns.patterns[role * 2] = patternGen.generateGrooveWithComplement(
-                    style, length, density, variation, patterns.patterns[2], patterns.patterns[0], config);
-            } else {
-                patterns.patterns[role * 2] = patternGen.generate(roleType, style, length, density, variation);
-            }
-        } else {
-            // Lead - optional groove avoidance
-            WorldRhythm::PatternGenerator::InterlockConfig config =
-                WorldRhythm::PatternGenerator::getStyleInterlockConfig(styleIndex);
-            if (config.leadAvoidsGroove) {
-                patterns.patterns[role * 2] = patternGen.generateWithInterlock(
-                    roleType, style, length, density * 0.6f, variation, patterns.patterns[4]);
-            } else {
-                patterns.patterns[role * 2] = patternGen.generate(roleType, style, length, density * 0.6f, variation);
-            }
-        }
-
-        // Generate secondary pattern (complementary)
-        // For Gamelan style (5), use KotekanEngine for proper interlocking
-        if (styleIndex == 5 && (role == 2 || role == 3)) {  // Gamelan Groove or Lead
-            WorldRhythm::KotekanType kotekanType = kotekanEngine.getRecommendedType(styleIndex);
-            kotekanEngine.setType(kotekanType);
-            kotekanEngine.setIntensity(density);
-
-            WorldRhythm::KotekanPair kotekan = kotekanEngine.splitIntoKotekan(
-                patterns.patterns[role * 2], 0.5f);
-
-            patterns.patterns[role * 2] = kotekan.polos;
-            patterns.patterns[role * 2 + 1] = kotekan.sangsih;
-        }
-        // For Breakbeat style (8), use AmenBreakEngine
-        else if (styleIndex == 8) {
-            if (role == 1) {  // Foundation = Kick
-                patterns.patterns[role * 2] = amenBreakEngine.generateKick(length, density);
-                patterns.patterns[role * 2 + 1] = amenBreakEngine.generateKick(length, density * 0.7f);
-            } else if (role == 2) {  // Groove = Snare
-                patterns.patterns[role * 2] = amenBreakEngine.generateSnare(length, density);
-                patterns.patterns[role * 2 + 1] = amenBreakEngine.generateSnare(length, density * 0.6f);
-            } else if (role == 3) {  // Lead = Hihat + chops
-                float chopIntensity = variation;
-                patterns.patterns[role * 2] = amenBreakEngine.generateRandomChop(length, density, chopIntensity);
-                patterns.patterns[role * 2 + 1] = amenBreakEngine.generateHihat(length, density * 0.8f);
-            } else {
-                // Timeline uses standard generation
-                patterns.patterns[role * 2 + 1] = patternGen.generateWithInterlock(
-                    roleType, style, length, density * 0.5f, variation + 0.2f,
-                    patterns.patterns[role * 2]);
-            }
-        }
-        else {
-            patterns.patterns[role * 2 + 1] = patternGen.generateWithInterlock(
-                roleType, style, length, density * 0.5f, variation + 0.2f,
-                patterns.patterns[role * 2]);
-        }
-
-        // Apply CrossRhythmEngine for African/Cuban/Brazilian styles (0, 1, 2)
-        if ((styleIndex == 0 || styleIndex == 1 || styleIndex == 2) && role == 2) {
-            WorldRhythm::CrossRhythmType crType = crossRhythmEngine.getStyleCrossRhythm(styleIndex);
-            float crIntensity = crossRhythmEngine.getStyleCrossRhythmIntensity(styleIndex);
-            crossRhythmEngine.applyCrossRhythmOverlay(patterns.patterns[role * 2], crType, crIntensity, 0.6f);
-            crossRhythmEngine.applyCrossRhythmOverlay(patterns.patterns[role * 2 + 1], crType, crIntensity * 0.7f, 0.4f);
-        }
-
-        // Apply AsymmetricGroupingEngine for Balkan (3) and Indian (4) styles
-        if (styleIndex == 3 || styleIndex == 4) {
-            WorldRhythm::GroupingType groupType = WorldRhythm::AsymmetricGroupingEngine::getStyleDefaultGrouping(styleIndex);
-            asymmetricEngine.setGroupingType(groupType);
-            float intensity = (styleIndex == 3) ? 0.8f : 0.6f;
-            float secondaryIntensity = (styleIndex == 3) ? 0.6f : 0.45f;
-            asymmetricEngine.applyToPattern(patterns.patterns[role * 2], intensity);
-            asymmetricEngine.applyToPattern(patterns.patterns[role * 2 + 1], secondaryIntensity);
-        }
-
-        // Apply humanization with swing
-        if (humanizeAmount > 0.01f) {
-            humanize.setStyle(styleIndex);
-            humanize.setSwing(swingAmount);
-            humanize.setGrooveForStyle(styleIndex);  // Auto groove based on style
-            humanize.humanizePattern(patterns.patterns[role * 2], roleType, currentBar, 4);
-            humanize.humanizePattern(patterns.patterns[role * 2 + 1], roleType, currentBar, 4);
-        }
-
-        // Generate accents with adjustable probability
-        // Generate base accents from style
-        patternGen.generateAccents(patterns.patterns[role * 2], roleType, style);
-        patternGen.generateAccents(patterns.patterns[role * 2 + 1], roleType, style);
-
-        // Add extra accents based on ACCENT_PARAM (0=none, 1=all onsets become accents)
-        float accentAmount = params[ACCENT_PROB_PARAM].getValue();
-        if (accentAmount > 0.01f) {
-            for (int i = 0; i < patterns.patterns[role * 2].length; i++) {
-                if (patterns.patterns[role * 2].hasOnsetAt(i) && !patterns.patterns[role * 2].accents[i]) {
-                    bool isStrongBeat = (i % 4 == 0);
-                    float prob = isStrongBeat ? accentAmount : accentAmount * 0.5f;
-                    if ((float)rand() / RAND_MAX < prob) {
-                        patterns.patterns[role * 2].accents[i] = true;
-                    }
-                }
-                if (patterns.patterns[role * 2 + 1].hasOnsetAt(i) && !patterns.patterns[role * 2 + 1].accents[i]) {
-                    bool isStrongBeat = (i % 4 == 0);
-                    float prob = isStrongBeat ? accentAmount : accentAmount * 0.5f;
-                    if ((float)rand() / RAND_MAX < prob) {
-                        patterns.patterns[role * 2 + 1].accents[i] = true;
-                    }
-                }
-            }
-        }
-
-        // Add ghost notes based on GHOST_PARAM (now applies to all roles)
-        float ghostAmount = params[GHOST_PARAM].getValue();
-        if (ghostAmount > 0.01f) {
-            // Apply more ghost notes to Groove and Lead roles
-            float roleMultiplier = (role == WorldRhythm::GROOVE || role == WorldRhythm::LEAD) ? 1.0f : 0.5f;
-            patternGen.addGhostNotes(patterns.patterns[role * 2], style, ghostAmount * roleMultiplier);
-            patternGen.addGhostNotes(patterns.patterns[role * 2 + 1], style, ghostAmount * roleMultiplier * 0.8f);
-        }
-
-        // Save original patterns (before rest) for on-the-fly rest adjustment
-        originalPatterns.patterns[role * 2] = patterns.patterns[role * 2];
-        originalPatterns.patterns[role * 2 + 1] = patterns.patterns[role * 2 + 1];
-
-        // Apply RestEngine (position-weighted rest)
-        if (restAmount > 0.01f) {
-            restEngine.setStyle(styleIndex);
-            restEngine.applyRest(patterns.patterns[role * 2], roleType, restAmount);
-            restEngine.applyRest(patterns.patterns[role * 2 + 1], roleType, restAmount);
-        }
-
-        // Apply and cache synth preset for this role
+    void cacheRolePreset(int role, int publicStyle) {
+        int styleIndex = urvcv::ur_style_internal_index(publicStyle);
         const worldrhythm::ExtendedStylePreset& preset = worldrhythm::EXTENDED_PRESETS[styleIndex];
         int voiceBase = role * 2;
-        cachedFreqs[voiceBase] = preset.voices[voiceBase].freq;
-        cachedFreqs[voiceBase + 1] = preset.voices[voiceBase + 1].freq;
-        cachedDecays[voiceBase] = preset.voices[voiceBase].decay;
-        cachedDecays[voiceBase + 1] = preset.voices[voiceBase + 1].decay;
+        for (int v = 0; v < 2; v++) {
+            cachedFreqs[voiceBase + v] = preset.voices[voiceBase + v].freq;
+            cachedDecays[voiceBase + v] = preset.voices[voiceBase + v].decay;
+            cachedSweeps[voiceBase + v] = preset.voices[voiceBase + v].sweep;
+            cachedBends[voiceBase + v] = preset.voices[voiceBase + v].bend;
+        }
         worldrhythm::applyRolePreset(drumSynth, role, styleIndex);
+        if (role == 2 && styleIndex >= 0 && styleIndex <= 9) {   // GROOVE voice 3 (AU preset voice 6)
+            const urvcv::GrooveVoice3Preset& g3 = urvcv::kGrooveVoice3Presets[styleIndex];
+            grooveVoice3BaseFreq = g3.freq;
+            grooveVoice3BaseDecay = g3.decay;
+            grooveVoice3Synth.setMode(g3.noise ? worldrhythm::SynthMode::NOISE : worldrhythm::SynthMode::SINE);
+            grooveVoice3Synth.setFreq(g3.freq);
+            grooveVoice3Synth.setDecay(g3.decay);
+            grooveVoice3Synth.setSweep(0.0f);
+            grooveVoice3Synth.setBend(1.0f);
+        }
+        soundStyles[role] = publicStyle;
+    }
 
-        // Apply TUNE/DECAY modifiers
+    // AU generateAllInterlocked (module creation / reset / randomize).
+    void regenerateAllPatternsInterlocked() {
+        int pub[4], internal[4], len[4];
+        float dens[4];
+        for (int r = 0; r < 4; r++) {
+            pub[r] = readRoleStyle(r);
+            internal[r] = urvcv::ur_style_internal_index(pub[r]);
+            dens[r] = params[TIMELINE_DENSITY_PARAM + r * 5].getValue();
+            len[r] = readRoleLength(r);
+            player.rescaleKey(r, len[r]);
+            roleLengths[r] = len[r];
+        }
+        makeGenerator().generateAllInterlocked(internal, dens, len);
+        for (int r = 0; r < 4; r++) {
+            cacheRolePreset(r, pub[r]);
+            lastStyles[r] = pub[r];
+            lastDensities[r] = dens[r];
+            lastLengths[r] = len[r];
+        }
         applySynthModifiers();
+        genPlayer.buildBase(patterns.patterns, roleLengths, 0xFu, timelineStyleSwing(), &grooveVoice3);
+        genPlayer.renewSeeds(true, 0xFu, params[FILL_PARAM].getValue());
+        lastSwing = params[SWING_PARAM].getValue();
+    }
 
-        // Update tracking
-        lastStyles[role] = styleIndex;
+    // AU regenerateRole (GENERATE button for every role, or one role whose knobs changed).
+    // 2026-12-09 worker thread, genMutex held: values come from genStore (what the audio side
+    // stored, CV included); the drum sound follows on the audio side (soundStyles).
+    void regenerateRolePattern(int role, int pub, float density, int length) {
+        pub = clamp(pub, 0, UR_NUM_STYLES - 1);
+        density = clamp(density, 0.0f, 0.9f);
+        length = clamp(length, UR_MIN_LENGTH, UR_MAX_LENGTH);
+        roleLengths[role] = length;
+
+        makeGenerator().regenerateRole(role, urvcv::ur_style_internal_index(pub), density, length);
+
+        lastStyles[role] = pub;
         lastDensities[role] = density;
         lastLengths[role] = length;
+        genState.roleGen[role]++;
+        genPlayer.buildBase(patterns.patterns, roleLengths, 1u << role, timelineStyleSwing(), &grooveVoice3);
+        genPlayer.renewSeeds(false, 1u << role, genStore.overlay[4].load(std::memory_order_relaxed));
     }
 
+    // Creation / reset (UI thread): generate every role, then hand the result to the audio side.
     void regenerateAllPatterns() {
+        urvcv::VcvGenGuard lock(genMutex);
         regenerateAllPatternsInterlocked();
+        publishLocked();
     }
 
-    // Reapply rest from original patterns without regenerating rhythm
-    void reapplyRest(float restAmount) {
-        for (int role = 0; role < 4; role++) {
-            int baseParam = role * 5;
-            int styleIndex = static_cast<int>(params[TIMELINE_STYLE_PARAM + baseParam].getValue());
-            styleIndex = clamp(styleIndex, 0, WorldRhythm::NUM_STYLES - 1);
-            WorldRhythm::Role roleType = static_cast<WorldRhythm::Role>(role);
-
-            // Copy from original patterns
-            patterns.patterns[role * 2] = originalPatterns.patterns[role * 2];
-            patterns.patterns[role * 2 + 1] = originalPatterns.patterns[role * 2 + 1];
-
-            // Apply rest if needed
-            if (restAmount > 0.01f) {
-                restEngine.setStyle(styleIndex);
-                restEngine.applyRest(patterns.patterns[role * 2], roleType, restAmount);
-                restEngine.applyRest(patterns.patterns[role * 2 + 1], roleType, restAmount);
-            }
+    // AU publishLocked (genMutex held): compose the pass the playhead is in and the pass after
+    // it (GHOST), publish through the seqlock. The audio side only copies.
+    void publishLocked() {
+        genState.composedOverlaySerial = genStore.overlaySerial.load(std::memory_order_acquire);
+        float ov[5];
+        for (int i = 0; i < 5; i++) ov[i] = genStore.overlay[i].load(std::memory_order_relaxed);
+        const float bpm = genStore.bpm.load(std::memory_order_relaxed);
+        const int cycle = genStore.cycle.load(std::memory_order_relaxed);
+        int pub[4];
+        for (int r = 0; r < 4; r++) pub[r] = clamp(lastStyles[r], 0, UR_NUM_STYLES - 1);
+        urvcv::vcvComposePass(genPlayer, ov, pub, bpm, cycle, &genScratch.cur);
+        if (ov[2] > 0.0f) {
+            urvcv::vcvComposePass(genPlayer, ov, pub, bpm, cycle + 1, &genScratch.next);
+        } else {
+            std::memcpy(&genScratch.next, &genScratch.cur, sizeof(urvcv::URPatternSnapshot));
         }
-        appliedRest = restAmount;
-    }
-
-    // Trigger voice with articulation type applied
-    // Uses ArticulationProfiles to select articulation based on style, role, and amount
-    void triggerWithArticulation(int voice, float velocity, bool accent, float sampleRate,
-                                  int role = -1, bool isStrongBeat = false) {
-        // Get articulation amount from parameter (0 = no articulation, 1 = max)
-        float articulationAmount = params[ARTICULATION_PARAM].getValue();
-
-        // Determine role from voice if not provided
-        if (role < 0) {
-            role = voice / 2;  // Each role has 2 voices
-        }
-
-        // Get style for this specific role (each role can have different style)
-        int baseParam = role * 5;  // 5 params per role
-        int currentStyle = static_cast<int>(params[TIMELINE_STYLE_PARAM + baseParam].getValue());
-
-        // Select articulation using profile system
-        WorldRhythm::ArticulationType art = WorldRhythm::selectArticulation(
-            currentStyle, role, articulationAmount, accent, isStrongBeat);
-
-        float finalVel = velocity;
-
-        switch (art) {
-            case WorldRhythm::ArticulationType::GHOST:
-                finalVel = velocity * 0.2f;  // Very soft
-                drumSynth.triggerVoice(voice, finalVel);
-                gatePulses[voice].trigger(0.001f);
-                break;
-
-            case WorldRhythm::ArticulationType::ACCENT:
-                finalVel = std::min(1.0f, velocity * 1.3f);  // Emphasized
-                drumSynth.triggerVoice(voice, finalVel);
-                gatePulses[voice].trigger(0.001f);
-                accentPulses[voice].trigger(0.001f);
-                break;
-
-            case WorldRhythm::ArticulationType::RIM:
-                // Rim shot - slightly higher pitch feel (handled by shorter decay)
-                finalVel = velocity * 1.1f;
-                drumSynth.triggerVoice(voice, finalVel);
-                gatePulses[voice].trigger(0.001f);
-                break;
-
-            case WorldRhythm::ArticulationType::FLAM: {
-                // Use ArticulationEngine for proper flam generation
-                WorldRhythm::ExpandedHit hit = articulationEngine.generateFlam(velocity);
-                scheduleExpandedHit(voice, hit, accent, sampleRate, role);
-                break;
-            }
-
-            case WorldRhythm::ArticulationType::DRAG: {
-                // Use ArticulationEngine for proper drag generation
-                WorldRhythm::ExpandedHit hit = articulationEngine.generateDrag(velocity);
-                scheduleExpandedHit(voice, hit, accent, sampleRate, role);
-                break;
-            }
-
-            case WorldRhythm::ArticulationType::BUZZ: {
-                // Use ArticulationEngine for proper buzz generation
-                // Duration of 0.032s gives 4 bounces at default 15ms interval
-                WorldRhythm::ExpandedHit hit = articulationEngine.generateBuzz(velocity, 0.032f, 4);
-                scheduleExpandedHit(voice, hit, accent, sampleRate, role);
-                break;
-            }
-
-            case WorldRhythm::ArticulationType::RUFF: {
-                // Use ArticulationEngine for proper ruff generation
-                WorldRhythm::ExpandedHit hit = articulationEngine.generateRuff(velocity);
-                scheduleExpandedHit(voice, hit, accent, sampleRate, role);
-                break;
-            }
-
-            case WorldRhythm::ArticulationType::NORMAL:
-            default:
-                drumSynth.triggerVoice(voice, velocity);
-                gatePulses[voice].trigger(0.001f);
-                break;
-        }
-
-        currentVelocities[voice] = finalVel;
-        currentAccents[voice] = accent;
-        if (accent && art != WorldRhythm::ArticulationType::GHOST) {
-            accentPulses[voice].trigger(0.001f);
-        }
-    }
-
-    // Helper: Schedule ExpandedHit notes as DelayedTriggers
-    void scheduleExpandedHit(int voice, const WorldRhythm::ExpandedHit& hit, bool accent, float sampleRate, int role) {
-        // Pre-calculate decay multiplier for VCA
-        int baseParam = role * 5;
-        float decayMult = params[TIMELINE_DECAY_PARAM + baseParam].getValue();
-        if (inputs[TIMELINE_DECAY_CV_INPUT + role * 4].isConnected()) {
-            decayMult += inputs[TIMELINE_DECAY_CV_INPUT + role * 4].getVoltage() * 0.18f;
-            decayMult = clamp(decayMult, 0.2f, 2.0f);
-        }
-        float vcaDecayMs = 200.0f * decayMult;
-
-        for (size_t i = 0; i < hit.notes.size(); i++) {
-            const WorldRhythm::ExpandedNote& note = hit.notes[i];
-
-            // Convert relative timing (seconds) to samples
-            // Negative timing means before beat, positive means after
-            float timingSeconds = note.timing;
-
-            if (timingSeconds <= 0.0f && i == 0) {
-                // First note with zero or negative timing: trigger immediately
-                drumSynth.triggerVoice(voice, note.velocity);
-                gatePulses[voice].trigger(0.001f);
-                currentVelocities[voice] = note.velocity;
-                currentAccents[voice] = note.isAccent && accent;
-                // Trigger VCA for external audio
-                externalVCA[voice].trigger(vcaDecayMs, sampleRate, note.velocity);
-                if (note.isAccent && accent) {
-                    accentPulses[voice].trigger(0.001f);
-                }
-            } else {
-                // Schedule as delayed trigger
-                // For negative timing, we need to offset from the first note
-                float delayFromFirst = timingSeconds - hit.notes[0].timing;
-                DelayedTrigger dt;
-                dt.samplesRemaining = static_cast<int>(sampleRate * delayFromFirst);
-                dt.voice = voice;
-                dt.velocity = note.velocity;
-                dt.isAccent = note.isAccent && accent;
-                dt.role = role;  // Pass role for VCA triggering
-                dt.isStrongBeat = false;
-                dt.isSubNote = true;  // Mark as sub-note (no further articulation needed)
-                if (dt.samplesRemaining > 0) {
-                    if (delayedTriggerCount < MAX_DELAYED_TRIGGERS) {
-                        delayedTriggers[delayedTriggerCount++] = dt;
-                    }
-                } else if (i > 0) {
-                    // Immediate trigger for notes at same time as first
-                    drumSynth.triggerVoice(voice, note.velocity);
-                    gatePulses[voice].trigger(0.001f);
-                    currentVelocities[voice] = note.velocity;
-                    currentAccents[voice] = note.isAccent && accent;
-                    // Trigger VCA for external audio
-                    externalVCA[voice].trigger(vcaDecayMs, sampleRate, note.velocity);
-                }
-            }
-        }
-    }
-
-    // Generate fill patterns for all roles based on current style
-    void generateFillPatterns(float intensity) {
-        // Get main style from Timeline for fill type selection
-        int mainStyleIndex = static_cast<int>(params[TIMELINE_STYLE_PARAM].getValue());
-        mainStyleIndex = clamp(mainStyleIndex, 0, 9);
-
-        // Use pre-calculated fill length (already clamped to fit within bar)
-        // This ensures fill doesn't exceed bar boundary
-        int fillLengthSteps = fillLengthStepsPlanned;
-
-        // Fallback if not pre-planned (e.g., manual FILL trigger)
-        if (fillLengthSteps <= 0) {
-            int maxLen = *std::max_element(roleLengths, roleLengths + 4);
-            int fillLengthBeats = fillGen.getFillLengthBeats(intensity);
-            fillLengthSteps = fillLengthBeats * 4;
-            // Allow fill up to full bar length (like RhythmEngine)
-            fillLengthSteps = std::min(fillLengthSteps, maxLen);
-            fillLengthSteps = std::max(fillLengthSteps, 4);
-        }
-
-        fillStepsRemaining = fillLengthSteps;
-
+        genScratch.cycle = cycle;
         for (int r = 0; r < 4; r++) {
-            int baseParam = r * 5;
-            int styleIndex = static_cast<int>(params[TIMELINE_STYLE_PARAM + baseParam].getValue());
-            styleIndex = clamp(styleIndex, 0, 9);
+            genScratch.publicStyle[r] = pub[r];
+            genScratch.roleLength[r] = clamp(roleLengths[r], UR_MIN_LENGTH, UR_MAX_LENGTH);
+            genScratch.roleGen[r] = genState.roleGen[r];
+        }
+        genState.publishedTempoClass = urvcv::ur_phrase_tempo_class(bpm);
+        genState.ghostCycle = cycle;
+        genChannel.publish(genScratch);
+    }
 
-            WorldRhythm::Role roleType = static_cast<WorldRhythm::Role>(r);
-
-            // Check if this role should participate in fill
-            WorldRhythm::FillType fillType = fillGen.selectFillType(styleIndex, roleType);
-            if (!fillGen.shouldRoleFill(roleType, fillType)) {
-                // Role doesn't do fill - COPY normal pattern (maintains during fill)
-                // This is important: Timeline/Foundation should keep playing, not go silent
-                int normalLen = patterns.patterns[r * 2].length;
-                fillPatterns.patterns[r * 2] = WorldRhythm::Pattern(fillLengthSteps);
-                fillPatterns.patterns[r * 2 + 1] = WorldRhythm::Pattern(fillLengthSteps);
-                for (int i = 0; i < fillLengthSteps; i++) {
-                    int srcIdx = i % normalLen;
-                    if (patterns.patterns[r * 2].hasOnsetAt(srcIdx)) {
-                        fillPatterns.patterns[r * 2].setOnset(i, patterns.patterns[r * 2].getVelocity(srcIdx));
-                        fillPatterns.patterns[r * 2].accents[i] = patterns.patterns[r * 2].accents[srcIdx];
-                    }
-                    if (patterns.patterns[r * 2 + 1].hasOnsetAt(srcIdx)) {
-                        fillPatterns.patterns[r * 2 + 1].setOnset(i, patterns.patterns[r * 2 + 1].getVelocity(srcIdx));
-                    }
-                }
-                continue;
-            }
-
-            // Get role-adjusted intensity
-            float roleIntensity = fillGen.getRoleFillIntensity(roleType, intensity);
-
-            // For Afro-Cuban style (1), use LlamadaEngine for authentic llamada fills
-            if (styleIndex == 1 && (r == 2 || r == 3)) {  // Afro-Cuban Groove or Lead
-                // Select llamada type based on intensity
-                WorldRhythm::LlamadaType llamadaType;
-                if (intensity > 0.8f) {
-                    llamadaType = WorldRhythm::LlamadaType::DIABLO;
-                } else if (intensity > 0.6f) {
-                    llamadaType = WorldRhythm::LlamadaType::MAMBO_CALL;
-                } else if (intensity > 0.4f) {
-                    llamadaType = WorldRhythm::LlamadaType::MONTUNO_ENTRY;
-                } else {
-                    llamadaType = WorldRhythm::LlamadaType::STANDARD;
-                }
-                llamadaEngine.setType(llamadaType);
-
-                // Generate llamada call pattern
-                WorldRhythm::Pattern llamadaPattern = llamadaEngine.generateCall(fillLengthSteps, roleIntensity);
-
-                // Apply with variation
-                fillPatterns.patterns[r * 2] = llamadaEngine.addVariation(llamadaPattern, 0.2f);
-
-                // Secondary voice gets response pattern
-                fillPatterns.patterns[r * 2 + 1] = llamadaEngine.generateResponse(fillLengthSteps, roleIntensity * 0.8f);
-            } else {
-                // Standard fill generation for other styles
-                WorldRhythm::FillPattern fillVelocities = fillGen.generateFillPattern(fillType, fillLengthSteps, roleIntensity);
-
-                // Apply to primary voice pattern
-                fillPatterns.patterns[r * 2] = WorldRhythm::Pattern(fillLengthSteps);
-                for (int i = 0; i < fillVelocities.length; i++) {
-                    if (fillVelocities.velocities[i] > 0.01f) {
-                        fillPatterns.patterns[r * 2].setOnset(i, fillVelocities.velocities[i]);
-                        // High velocity = accent
-                        if (fillVelocities.velocities[i] > 0.75f) {
-                            fillPatterns.patterns[r * 2].accents[i] = true;
-                        }
-                    }
-                }
-
-                // Secondary voice - sparser fill (50% of primary)
-                fillPatterns.patterns[r * 2 + 1] = WorldRhythm::Pattern(fillLengthSteps);
-                for (int i = 0; i < fillVelocities.length; i += 2) {
-                    if (fillVelocities.velocities[i] > 0.3f) {
-                        fillPatterns.patterns[r * 2 + 1].setOnset(i, fillVelocities.velocities[i] * 0.7f);
-                    }
-                }
+    // AU generateChangedRoles (genMutex held): only roles past the VCV thresholds regenerate
+    // (style / LENGTH changed, DENSITY moved more than 0.04 or reached 0).
+    void generateChangedRolesLocked(uint32_t serial) {
+        for (int r = 0; r < 4; r++) {
+            const int s = genStore.style[r].load(std::memory_order_relaxed);
+            const float d = genStore.density[r].load(std::memory_order_relaxed);
+            const int l = genStore.length[r].load(std::memory_order_relaxed);
+            if (s < 0 || l < 0) continue;   // audio side has not stored this role yet
+            const bool densityBecameZero = (d < 0.01f && lastDensities[r] >= 0.01f);
+            const bool densityChanged = std::abs(d - lastDensities[r]) > 0.04f;
+            if (s != lastStyles[r] || densityBecameZero || densityChanged || l != lastLengths[r]) {
+                regenerateRolePattern(r, s, d, l);
             }
         }
+        genState.generatedSerial = serial;
+        genState.lastTickSerial = serial;
+        publishLocked();
+    }
 
-        currentFillType = fillGen.selectFillType(mainStyleIndex, WorldRhythm::GROOVE);
-        fillActive = true;
+    // AU generateTimerTick, every 50 ms on genThread (AsyncThread, never in process()).
+    void genTick() {
+        const uint32_t serial = genStore.generateSerial.load(std::memory_order_acquire);
+        const uint32_t requests = genStore.generateRequests.load(std::memory_order_acquire);
+        // MetaModule: the async task runs in an interrupt and must not wait. When the GUI side
+        // holds the lock this pass is skipped; the serials stay unhandled, so the next pass does it.
+        if (!genMutex.try_lock()) return;
+        urvcv::VcvGenGuard lock(genMutex, urvcv::VcvGenAdopt{});
+        genTickLocked(serial, requests);
+    }
+
+    void genTickLocked(uint32_t serial, uint32_t requests) {
+        // GENERATE (button / trigger / save without a pattern): every role regenerates and
+        // every fill seed is renewed (VCV GENERATE).
+        if (requests != genState.handledRequests) {
+            genState.handledRequests = requests;
+            for (int r = 0; r < 4; r++) {
+                const int s = genStore.style[r].load(std::memory_order_relaxed);
+                const int l = genStore.length[r].load(std::memory_order_relaxed);
+                if (s < 0 || l < 0) continue;
+                regenerateRolePattern(r, s, genStore.density[r].load(std::memory_order_relaxed), l);
+            }
+            genPlayer.renewSeeds(true, 0u, genStore.overlay[4].load(std::memory_order_relaxed));
+            genState.generatedSerial = serial;
+            genState.lastTickSerial = serial;
+            publishLocked();
+            return;
+        }
+        // Debounce: regenerate once the generation values held still for one tick; while a
+        // style / density CV is patched they move continuously, so check every tick (AU
+        // generateRampActive). The 0.04 threshold still decides which roles regenerate.
+        bool shouldGenerate = false;
+        if (serial != genState.generatedSerial) {
+            shouldGenerate = (serial == genState.lastTickSerial)
+                          || genStore.cvActive.load(std::memory_order_relaxed);
+            genState.lastTickSerial = serial;
+        }
+        if (shouldGenerate) {
+            generateChangedRolesLocked(serial);
+            return;
+        }
+        // Overlay knob / tempo class / GHOST loop pass: recompose only.
+        const int cycle = genStore.cycle.load(std::memory_order_relaxed);
+        const bool cycleChanged = (cycle != genState.ghostCycle)
+                               && genStore.overlay[2].load(std::memory_order_relaxed) > 0.0f;
+        const int tempoClass = urvcv::ur_phrase_tempo_class(genStore.bpm.load(std::memory_order_relaxed));
+        if (genStore.overlaySerial.load(std::memory_order_acquire) != genState.composedOverlaySerial
+            || tempoClass != genState.publishedTempoClass || cycleChanged) {
+            publishLocked();
+        }
+    }
+
+    // One hit (replaces the old articulation trigger: no flam / drag / ruff / buzz).
+    void fireVoice(int voice, float velocity, bool accent, float decayMult, float sampleRate) {
+        if (voice < 0 || voice >= 8) return;
+        drumSynth.triggerVoice(voice, velocity);
+        gatePulses[voice].trigger(0.001f);
+        if (accent) accentPulses[voice].trigger(0.001f);
+        currentVelocities[voice] = velocity;
+        currentAccents[voice] = accent;
+        velocityEnv[voice].trigger((decayMult - 0.2f) / 1.8f, sampleRate, velocity);
+        externalVCA[voice].trigger(200.0f * decayMult, sampleRate, velocity);
     }
 
     void process(const ProcessArgs& args) override {
+        loadingOldSave = false;   // loading has ended, knobs use the current ranges
+
         // Set sample rate on first process
-        static bool initialized = false;
-        if (!initialized) {
+        if (!drumSynthSampleRateSet) {
             drumSynth.setSampleRate(args.sampleRate);
-            initialized = true;
+            grooveVoice3Synth.setSampleRate(args.sampleRate);
+            drumSynthSampleRateSet = true;
         }
 
-        // Process delayed triggers (for swing/groove timing and Flam, Drag, Buzz, Ruff articulations)
-        for (int i = 0; i < delayedTriggerCount; ) {
-            delayedTriggers[i].samplesRemaining -= 1.0f;
-            if (delayedTriggers[i].samplesRemaining <= 0) {
-                // Calculate VCA decay for this role
-                int baseParam = delayedTriggers[i].role * 5;
-                float decayMult = params[TIMELINE_DECAY_PARAM + baseParam].getValue();
-                if (inputs[TIMELINE_DECAY_CV_INPUT + delayedTriggers[i].role * 4].isConnected()) {
-                    decayMult += inputs[TIMELINE_DECAY_CV_INPUT + delayedTriggers[i].role * 4].getVoltage() * 0.18f;
-                    decayMult = clamp(decayMult, 0.2f, 2.0f);
-                }
-                float vcaDecayMs = 200.0f * decayMult;
-
-                if (!delayedTriggers[i].isSubNote) {
-                    // Main trigger - apply articulation
-                    triggerWithArticulation(delayedTriggers[i].voice, delayedTriggers[i].velocity,
-                                           delayedTriggers[i].isAccent, args.sampleRate,
-                                           delayedTriggers[i].role, delayedTriggers[i].isStrongBeat);
-                    // Trigger VCA for external audio
-                    externalVCA[delayedTriggers[i].voice].trigger(vcaDecayMs, args.sampleRate, delayedTriggers[i].velocity);
-                } else {
-                    // Articulation sub-note - direct trigger (no further articulation)
-                    drumSynth.triggerVoice(delayedTriggers[i].voice, delayedTriggers[i].velocity);
-                    gatePulses[delayedTriggers[i].voice].trigger(0.001f);
-                    currentVelocities[delayedTriggers[i].voice] = delayedTriggers[i].velocity;
-                    currentAccents[delayedTriggers[i].voice] = delayedTriggers[i].isAccent;
-                    // Trigger VCA for external audio (sub-notes also trigger VCA)
-                    externalVCA[delayedTriggers[i].voice].trigger(vcaDecayMs, args.sampleRate, delayedTriggers[i].velocity);
-                    if (delayedTriggers[i].isAccent) {
-                        accentPulses[delayedTriggers[i].voice].trigger(0.001f);
-                    }
-                }
-                // Remove by swapping with last element
-                delayedTriggers[i] = delayedTriggers[--delayedTriggerCount];
-            } else {
-                ++i;
+        // Cache role params for Random Exclusive feature (restore after randomize)
+        for (int role = 0; role < 4; role++) {
+            int baseParam = role * 5;
+            for (int p = 0; p < 5; p++) {
+                cachedRoleParams[role][p] = params[TIMELINE_STYLE_PARAM + baseParam + p].getValue();
             }
         }
 
@@ -1447,13 +1112,27 @@ struct UniversalRhythm : Module {
         float variation = params[VARIATION_PARAM].getValue();
         float restAmount = params[REST_PARAM].getValue();
         if (inputs[REST_CV_INPUT].isConnected()) {
-            restAmount += inputs[REST_CV_INPUT].getVoltage() * 0.1f;
+            float cv = inputs[REST_CV_INPUT].getVoltage();
+            restAmount += cv * 0.1f;
             restAmount = clamp(restAmount, 0.0f, 1.0f);
+            restCvMod = clamp(cv / 10.0f, -1.0f, 1.0f);
+        } else {
+            restCvMod = 0.0f;
         }
-        // Note: Swing is read in regenerate functions, not here - changes don't trigger regeneration
-
-        // Only variation triggers full regeneration, REST is applied on-the-fly
-        bool globalRegenNeeded = std::abs(variation - lastVariation) > 0.05f;
+        // 2026-12-08: VARIATION / REST / GHOST / ACCENT / FILL are playback overlays
+        // (ur_compose_phrase); they never regenerate the pattern (AU behaviour).
+        bool globalRegenNeeded = false;
+        bool genCvActive = false;
+        // 2026-12-09: take the worker's latest result (seqlock copy, no lock / allocation).
+        if (genReader.pull(genChannel)) {
+            for (int r = 0; r < 4; r++) player.rescaleKey(r, genReader.live->roleLength[r]);
+            playSel = -1;
+        }
+        if (loadRegenPending) {
+            // AU fullGeneratePending: the worker regenerates every role on its next tick.
+            loadRegenPending = false;
+            globalRegenNeeded = true;
+        }
 
         // Check per-role FREQ/DECAY changes (don't need full regen, just synth update)
         bool synthUpdateNeeded = false;
@@ -1472,8 +1151,8 @@ struct UniversalRhythm : Module {
             globalRegenNeeded = true;
         }
 
-        // Update synth params without full regeneration
-        if (synthUpdateNeeded && !globalRegenNeeded) {
+        // Update synth params without full regeneration (regeneration is on the worker now)
+        if (synthUpdateNeeded) {
             applySynthModifiers();
         }
 
@@ -1484,41 +1163,60 @@ struct UniversalRhythm : Module {
             float styleCV = 0.0f;
             if (inputs[TIMELINE_STYLE_CV_INPUT + r * 4].isConnected()) {
                 styleCV = inputs[TIMELINE_STYLE_CV_INPUT + r * 4].getVoltage();
+                roleCvMod[r][0] = clamp(styleCV / 10.0f, -1.0f, 1.0f);
+            } else {
+                roleCvMod[r][0] = 0.0f;
             }
             int styleIndex = static_cast<int>(params[TIMELINE_STYLE_PARAM + baseParam].getValue() + styleCV);
-            styleIndex = clamp(styleIndex, 0, 9);
+            styleIndex = clamp(styleIndex, 0, UR_NUM_STYLES - 1);
 
             float densityCV = 0.0f;
             if (inputs[TIMELINE_DENSITY_CV_INPUT + r * 4].isConnected()) {
-                densityCV = inputs[TIMELINE_DENSITY_CV_INPUT + r * 4].getVoltage() * 0.1f;
+                float cv = inputs[TIMELINE_DENSITY_CV_INPUT + r * 4].getVoltage();
+                densityCV = cv * 0.1f;
+                roleCvMod[r][1] = clamp(cv / 10.0f, -1.0f, 1.0f);
+            } else {
+                roleCvMod[r][1] = 0.0f;
             }
             float density = clamp(params[TIMELINE_DENSITY_PARAM + baseParam].getValue() + densityCV, 0.0f, 0.9f);
 
-            int length = static_cast<int>(params[TIMELINE_LENGTH_PARAM + baseParam].getValue());
+            // Calculate FREQ and DECAY cvMod values
+            if (inputs[TIMELINE_FREQ_CV_INPUT + r * 4].isConnected()) {
+                float cv = inputs[TIMELINE_FREQ_CV_INPUT + r * 4].getVoltage();
+                roleCvMod[r][2] = clamp(cv / 10.0f, -1.0f, 1.0f);
+            } else {
+                roleCvMod[r][2] = 0.0f;
+            }
+            if (inputs[TIMELINE_DECAY_CV_INPUT + r * 4].isConnected()) {
+                float cv = inputs[TIMELINE_DECAY_CV_INPUT + r * 4].getVoltage();
+                roleCvMod[r][3] = clamp(cv / 10.0f, -1.0f, 1.0f);
+            } else {
+                roleCvMod[r][3] = 0.0f;
+            }
 
-            // Check if regeneration needed for this role
-            // Special case: density=0 should ALWAYS trigger regen to ensure silence
-            bool densityBecameZero = (density < 0.01f && lastDensities[r] >= 0.01f);
-            bool densityChanged = std::abs(density - lastDensities[r]) > 0.04f;  // Reduced threshold
-            bool needsRegen = globalRegenNeeded ||
-                              styleIndex != lastStyles[r] ||
-                              densityBecameZero ||
-                              densityChanged ||
-                              length != lastLengths[r];
+            int length = readRoleLength(r);
 
-            if (needsRegen) {
-                regenerateRolePattern(r);
+            // 2026-12-09 AU split: only store the values (atomics, serial +1 on change); the
+            // worker thread decides on its 50 ms tick which roles regenerate (0.04 threshold,
+            // density reached 0, style / LENGTH changed). No generation, lock or allocation here.
+            genStore.setRole(r, styleIndex, density, length);
+            if (inputs[TIMELINE_STYLE_CV_INPUT + r * 4].isConnected() ||
+                inputs[TIMELINE_DENSITY_CV_INPUT + r * 4].isConnected()) {
+                genCvActive = true;
+            }
+
+            // AU URApplySound: the drum sound follows the stored style even when no
+            // regeneration happens (patch / preset / undo restore lastStyles).
+            if (styleIndex != soundStyles[r]) {
+                cacheRolePreset(r, styleIndex);
+                applySynthModifiers();
             }
         }
 
+        // GENERATE (also draws a new fill bar plan) runs on the worker: request only.
+        genStore.cvActive.store(genCvActive, std::memory_order_relaxed);
         if (globalRegenNeeded) {
-            lastVariation = variation;
-            appliedRest = restAmount;
-        }
-
-        // Check if REST amount changed significantly (reapply without regen)
-        if (std::abs(restAmount - appliedRest) > 0.03f) {
-            reapplyRest(restAmount);
+            genStore.generateRequests.fetch_add(1, std::memory_order_release);
         }
 
         // Process reset (input or button)
@@ -1526,201 +1224,88 @@ struct UniversalRhythm : Module {
                               resetButtonTrigger.process(params[RESET_BUTTON_PARAM].getValue());
         if (resetTriggered) {
             resetSteps();
+            player.alignResetToRecentClock(args.sampleRate);   // reset just after a clock: that clock = step 0
         }
 
-        // Process fill trigger (manual via FILL_INPUT)
-        float fillAmount = params[FILL_PARAM].getValue();
-        if (fillTrigger.process(inputs[FILL_INPUT].getVoltage())) {
-            // Manual trigger: always generate fill (use fillAmount as intensity)
-            if (fillAmount > 0.01f) {
-                generateFillPatterns(fillAmount);
-            }
-        }
+        // 2026-12-08: FILL_INPUT has no function (the fill is part of the phrase, last bar).
 
-        // Process clock with PPQN division
-        // ppqn=4: every clock = 1 step (16th note input)
-        // ppqn=2: every clock = 2 steps (8th note input)
-        // ppqn=1: every clock = 4 steps (quarter note input)
+        // ---- Clock: position in the 4-bar phrase (one bar = 4 beats) ----
+        player.syncPpqn(ppqn);   // PPQN changed while playing: position stays
+        player.tick();
         if (clockTrigger.process(inputs[CLOCK_INPUT].getVoltage())) {
             clockPulse.trigger(0.001f);
+            player.clockEdge(ppqn, args.sampleRate);
+        }
 
-            // Calculate steps per clock based on PPQN
-            // If ppqn=4, external clock is 16th notes, advance 1 step per clock
-            // If ppqn=2, external clock is 8th notes, advance 2 steps per clock
-            // If ppqn=1, external clock is quarter notes, advance 4 steps per clock
-            int stepsPerClock = 4 / ppqn;
+        double beats = player.beats(ppqn);
+        int cycle = 0;
+        int bar = 0;
+        double barBeatPos = 0.0;
+        if (beats >= 0.0) {
+            const double phraseBeats = 4.0 * urvcv::kVcvBars;
+            double phrasePos = std::fmod(beats, phraseBeats);
+            cycle = static_cast<int>(std::floor(beats / phraseBeats));
+            bar = clamp(static_cast<int>(phrasePos / 4.0), 0, urvcv::kVcvBars - 1);
+            barBeatPos = phrasePos - bar * 4.0;
+        }
 
-            // Get swing amount for timing offset calculation
-            float swingAmount = params[SWING_PARAM].getValue();
-
-            // Process each role independently (polymeter support)
-            // Get current groove template for timing offsets
-            float humanizeAmount = params[HUMANIZE_PARAM].getValue();
-            const WorldRhythm::GrooveTemplate& groove = humanize.getCurrentGroove();
-
-            // Track bar (based on longest pattern)
-            int maxLen = *std::max_element(roleLengths, roleLengths + 4);
-
-            // ========================================
-            // Fill Logic (deterministic rule-based, like breakbeat_cpp)
-            // ========================================
-            // Bar 2 (barInPhrase == 1): Small fill on beat 4 (last 4 steps)
-            // Bar 4 (barInPhrase == 3): Large fill on beats 3-4 (last 8 steps)
-            // fillAmount controls intensity, not probability
-            if (globalStep == 0 && !fillActive) {
-                if (fillAmount > 0.01f) {
-                    int barInPhrase = currentBar % 4;  // 0, 1, 2, 3
-
-                    if (barInPhrase == 3) {
-                        // Bar 4, 8, 12...: Large fill (beats 3-4 = 8 steps)
-                        nextBarHasFill = true;
-                        fillLengthStepsPlanned = 8;  // 2 beats = 8 steps
-                    } else if (barInPhrase == 1 && fillAmount > 0.3f) {
-                        // Bar 2, 6, 10...: Small fill (beat 4 = 4 steps) only if fillAmount > 30%
-                        nextBarHasFill = true;
-                        fillLengthStepsPlanned = 4;  // 1 beat = 4 steps
-                    } else {
-                        nextBarHasFill = false;
-                    }
-
-                    if (nextBarHasFill) {
-                        // Ensure fill fits within bar
-                        fillLengthStepsPlanned = std::min(fillLengthStepsPlanned, maxLen);
-                        fillStartStep = maxLen - fillLengthStepsPlanned;
-                        if (fillStartStep < 0) fillStartStep = 0;
-                    }
-                } else {
-                    nextBarHasFill = false;
+        // 2026-12-09: compose base -> DEVELOP -> overlay -> fill runs on the worker (AU
+        // publishLocked). Audio side: store the overlay values, then copy the published pass
+        // the playhead is in (cur, or next = GHOST pass after it) into player.play.
+        {
+            const float ov[5] = {variation, restAmount,
+                                 params[GHOST_PARAM].getValue(),
+                                 params[ACCENT_PROB_PARAM].getValue(),
+                                 params[FILL_PARAM].getValue()};
+            genStore.setOverlay(ov);
+            genStore.bpm.store(player.bpm, std::memory_order_relaxed);
+            genStore.cycle.store(cycle, std::memory_order_relaxed);
+            if (genReader.hasData) {
+                const int sel = (cycle == genReader.live->cycle + 1) ? 1 : 0;
+                if (sel != playSel) {
+                    std::memcpy(&player.play, sel ? &genReader.live->next : &genReader.live->cur,
+                                sizeof(urvcv::URPatternSnapshot));
+                    playSel = sel;
                 }
             }
+        }
 
-            // Step 2: At fillStartStep, trigger the fill
-            if (nextBarHasFill && !fillActive && globalStep == fillStartStep) {
-                generateFillPatterns(fillAmount);
-                nextBarHasFill = false;  // Consumed
-            }
-
-            // Process multiple steps if PPQN < 4 (lower resolution clock input)
-            for (int stepOffset = 0; stepOffset < stepsPerClock; stepOffset++) {
-                for (int r = 0; r < 4; r++) {
-                    int step = currentSteps[r];
-                    int voiceBase = r * 2;
-
-                    // Determine which pattern to use (fill or normal)
-                    int fillStep = fillActive ? (static_cast<int>(fillPatterns.patterns[0].length) - fillStepsRemaining) : step;
-                    int useStep = fillActive ? fillStep : step;
-
-                    // Calculate timing delay from groove template + swing
-                    // Groove template provides position-specific microtiming (LaidBack, Pushed, etc.)
-                    int pos = useStep % 16;
-                    float grooveOffsetMs = groove.offsets[pos] * humanizeAmount;
-
-                    // Add swing delay for off-beat positions
-                    float swingDelayMs = 0.0f;
-                    if ((useStep % 2) == 1 && swingAmount > 0.01f) {
-                        swingDelayMs = swingAmount * 40.0f;
-                    }
-
-                    // Combined timing: groove offset + swing (can be negative for Pushed groove)
-                    float totalDelayMs = grooveOffsetMs + swingDelayMs;
-                    float totalDelaySamples = (totalDelayMs / 1000.0f) * args.sampleRate;
-
-                    // Pre-calculate decay multiplier for VCA envelopes (used by both voices)
-                    int baseParam = r * 5;  // 5 params per role (SPREAD is separate)
-                    float decayMult = params[TIMELINE_DECAY_PARAM + baseParam].getValue();
+        if (beats >= 0.0) {
+            float swingAmount = params[SWING_PARAM].getValue();
+            for (int r = 0; r < 4; r++) {
+                int len = clamp(player.lastLen[r], UR_MIN_LENGTH, UR_MAX_LENGTH);
+                double stepsPerBeat = len / 4.0;
+                int q = urvcv::ur_swung_step(barBeatPos * stepsPerBeat, barBeatPos, stepsPerBeat,
+                                             player.bpm, swingAmount);
+                q = clamp(q, 0, len - 1);
+                long long key = (static_cast<long long>(cycle) * urvcv::kVcvBars + bar) * 64 + q;
+                if (key > player.lastKey[r]) {
+                    const long long prevKey = player.lastKey[r];
+                    player.lastKey[r] = key;
+                    float decayMult = params[TIMELINE_DECAY_PARAM + r * 5].getValue();
                     if (inputs[TIMELINE_DECAY_CV_INPUT + r * 4].isConnected()) {
                         decayMult += inputs[TIMELINE_DECAY_CV_INPUT + r * 4].getVoltage() * 0.18f;
                         decayMult = clamp(decayMult, 0.2f, 2.0f);
                     }
-
-                    // Determine if this is a strong beat (positions 0, 4, 8, 12 in 16-step)
-                    // Used by both primary and secondary voices
-                    bool isStrongBeat = (useStep % 4 == 0);
-
-                    // Primary voice
-                    WorldRhythm::Pattern& primaryPattern = fillActive ? fillPatterns.patterns[voiceBase] : patterns.patterns[voiceBase];
-                    if (useStep < static_cast<int>(primaryPattern.length) && primaryPattern.hasOnsetAt(useStep)) {
-                        float vel = primaryPattern.getVelocity(useStep);
-                        // Apply groove velocity modifier
-                        vel *= groove.velMods[pos];
-                        vel = std::clamp(vel, 0.0f, 1.0f);
-                        bool accent = primaryPattern.accents[useStep];
-
-                        if (totalDelaySamples > 1.0f) {
-                            // Positive delay: use delayed trigger
-                            if (delayedTriggerCount < MAX_DELAYED_TRIGGERS) {
-                                DelayedTrigger& dt = delayedTriggers[delayedTriggerCount++];
-                                dt.samplesRemaining = totalDelaySamples;
-                                dt.voice = voiceBase;
-                                dt.velocity = vel;
-                                dt.isAccent = accent;
-                                dt.role = r;
-                                dt.isStrongBeat = isStrongBeat;
-                                dt.isSubNote = false;
-                            }
-                        } else {
-                            // Zero or negative delay: trigger immediately
-                            // (negative means "ahead of beat" - we trigger now, which is effectively early)
-                            triggerWithArticulation(voiceBase, vel, accent, args.sampleRate, r, isStrongBeat);
-                            // Trigger VCA for external audio (use decay parameter for envelope length)
-                            // Base decay of 200ms, scaled by decay parameter and velocity
-                            float vcaDecayMs = 200.0f * decayMult;
-                            externalVCA[voiceBase].trigger(vcaDecayMs, args.sampleRate, vel);
+                    for (int v = 0; v < 2; v++) {
+                        int slot = urvcv::ur_voice_slot(r, v);
+                        bool hitAccent = false;   // skipped steps merged in (PPQN 1/2, uneven clock)
+                        float vel = player.stepHit(slot, prevKey, key, len, &hitAccent);
+                        if (vel > 0.0f) {
+                            fireVoice(r * 2 + v, std::min(vel, 1.0f), hitAccent,
+                                      decayMult, args.sampleRate);
                         }
                     }
-
-                    // Secondary voice
-                    WorldRhythm::Pattern& secondaryPattern = fillActive ? fillPatterns.patterns[voiceBase + 1] : patterns.patterns[voiceBase + 1];
-                    if (useStep < static_cast<int>(secondaryPattern.length) && secondaryPattern.hasOnsetAt(useStep)) {
-                        float vel = secondaryPattern.getVelocity(useStep);
-                        // Apply groove velocity modifier
-                        vel *= groove.velMods[pos];
-                        vel = std::clamp(vel, 0.0f, 1.0f);
-                        bool accent = secondaryPattern.accents[useStep];
-                        if (totalDelaySamples > 1.0f) {
-                            if (delayedTriggerCount < MAX_DELAYED_TRIGGERS) {
-                                DelayedTrigger& dt = delayedTriggers[delayedTriggerCount++];
-                                dt.samplesRemaining = totalDelaySamples;
-                                dt.voice = voiceBase + 1;
-                                dt.velocity = vel;
-                                dt.isAccent = accent;
-                                dt.role = r;
-                                dt.isStrongBeat = isStrongBeat;
-                                dt.isSubNote = false;
-                            }
-                        } else {
-                            triggerWithArticulation(voiceBase + 1, vel, accent, args.sampleRate, r, isStrongBeat);
-                            // Trigger VCA for external audio (use decay parameter for envelope length)
-                            float vcaDecayMs2 = 200.0f * decayMult;
-                            externalVCA[voiceBase + 1].trigger(vcaDecayMs2, args.sampleRate, vel);
-                        }
-                    }
-
-                    // Advance step for this role (always, even during fill)
-                    // This keeps currentSteps in sync with globalStep
-                    currentSteps[r]++;
-                    if (currentSteps[r] >= roleLengths[r]) {
-                        currentSteps[r] = 0;
+                    // GROOVE voice 3 (AU third GROOVE voice): internal synth only, no jack.
+                    if (r == 2) {
+                        bool acc3 = false;
+                        float vel3 = player.stepHit(urvcv::ur_voice_slot(2, 2), prevKey, key, len, &acc3);
+                        if (vel3 > 0.0f) grooveVoice3Synth.trigger(std::min(vel3, 1.0f));
                     }
                 }
-
-                // Handle fill progress
-                if (fillActive) {
-                    fillStepsRemaining--;
-                    if (fillStepsRemaining <= 0) {
-                        fillActive = false;
-                        currentFillType = WorldRhythm::FillType::NONE;
-                    }
-                }
+                currentSteps[r] = q;
             }
-
-            // Increment global step after processing
-            globalStep += stepsPerClock;
-
-            if (globalStep >= maxLen) {
-                globalStep = 0;
-                currentBar++;
-            }
+            currentBar = bar;
         }
 
         // Process audio with internal/external mix and stereo spread
@@ -1799,6 +1384,15 @@ struct UniversalRhythm : Module {
             float gainR2 = 0.5f * (1.0f + pan2);
             mixL += combined2 * gainL2;
             mixR += combined2 * gainR2;
+
+            // GROOVE voice 3: internal synth into Mix L/R only (AU pan 0.2), scaled by the
+            // GROOVE MIX like the internal part of voices 1-2 (no external input for it).
+            if (r == 2) {
+                float synthAudio3 = grooveVoice3Synth.process() * 5.0f * (1.0f - mix);
+                float pan3 = urvcv::kGrooveVoice3Pan * spread;
+                mixL += synthAudio3 * 0.5f * (1.0f - pan3);
+                mixR += synthAudio3 * 0.5f * (1.0f + pan3);
+            }
         }
 
         outputs[MIX_L_OUTPUT].setVoltage(std::tanh(mixL) * 5.0f);
@@ -1819,12 +1413,16 @@ struct UniversalRhythm : Module {
             // Pitch CV: 1V/Oct, C4 (261.63Hz) = 0V
             float pitchCV = 0.0f;
             if (currentFreqs[i] > 0) {
-                pitchCV = std::log2(currentFreqs[i] / C4_FREQ);
+                if (currentFreqs[i] != pitchCvFreq[i]) {
+                    pitchCvFreq[i] = currentFreqs[i];
+                    pitchCvCache[i] = std::log2(currentFreqs[i] / C4_FREQ);
+                }
+                pitchCV = pitchCvCache[i];
             }
             outputs[VOICE1_CV_OUTPUT + i].setVoltage(pitchCV);
 
-            // Velocity CV: 0-10V
-            outputs[VOICE1_ACCENT_OUTPUT + i].setVoltage(currentVelocities[i] * 10.0f);
+            // Velocity Envelope CV: 0-10V (MADDY+ style AD envelope)
+            outputs[VOICE1_ACCENT_OUTPUT + i].setVoltage(velocityEnv[i].process(args.sampleTime));
 
             lights[VOICE1_LIGHT + i].setBrightness(gate ? 1.0f : 0.0f);
         }
@@ -1832,22 +1430,470 @@ struct UniversalRhythm : Module {
 
     json_t* dataToJson() override {
         json_t* rootJ = json_object();
-json_object_set_new(rootJ, "currentBar", json_integer(currentBar));
+        json_object_set_new(rootJ, "currentBar", json_integer(currentBar));
         json_object_set_new(rootJ, "ppqn", json_integer(ppqn));
+        json_object_set_new(rootJ, "urSaveVersion", json_integer(urvcv::kVcvSaveVersion));
+        // 2026-12-09: patterns / last* / seeds are worker data (autosave runs on the UI thread).
+        urvcv::VcvGenGuard genLock(genMutex);
+        {
+            json_t* seedsJ = json_object();
+            json_object_set_new(seedsJ, "version", json_integer(genPlayer.seeds.version));
+            json_object_set_new(seedsJ, "global", json_integer(genPlayer.seeds.globalSeed));
+            json_object_set_new(seedsJ, "lastFill", json_real(genPlayer.seeds.lastFill));
+            json_t* roleJ = json_array();
+            json_t* roleFillJ = json_array();
+            for (int r = 0; r < 4; r++) {
+                json_array_append_new(roleJ, json_integer(genPlayer.seeds.roleSeed[r]));
+                json_array_append_new(roleFillJ, json_real(genPlayer.seeds.lastRoleFill[r]));
+            }
+            json_object_set_new(seedsJ, "role", roleJ);
+            json_object_set_new(seedsJ, "lastRoleFill", roleFillJ);
+            json_object_set_new(rootJ, "fillSeeds", seedsJ);
+        }
+
+        // Save randomExclude settings
+        json_t* excludeJ = json_array();
+        for (int i = 0; i < 4; i++) {
+            json_array_append_new(excludeJ, json_boolean(randomExclude[i]));
+        }
+        json_object_set_new(rootJ, "randomExclude", excludeJ);
+
+        // Save patterns for undo support
+        json_t* patternsJ = json_array();
+        for (int i = 0; i < 8; i++) {
+            json_t* patternJ = json_object();
+            json_object_set_new(patternJ, "length", json_integer(patterns.patterns[i].length));
+
+            json_t* velocitiesJ = json_array();
+            for (int j = 0; j < patterns.patterns[i].length; j++) {
+                json_array_append_new(velocitiesJ, json_real(patterns.patterns[i].velocities[j]));
+            }
+            json_object_set_new(patternJ, "velocities", velocitiesJ);
+
+            json_t* accentsJ = json_array();
+            for (int j = 0; j < patterns.patterns[i].length; j++) {
+                json_array_append_new(accentsJ, json_boolean(patterns.patterns[i].accents[j]));
+            }
+            json_object_set_new(patternJ, "accents", accentsJ);
+
+            json_array_append_new(patternsJ, patternJ);
+        }
+        json_object_set_new(rootJ, "patterns", patternsJ);
+
+        // GROOVE voice 3 (2026-12-09; separate key so the 8-pattern block keeps its format)
+        {
+            json_t* g3J = json_object();
+            json_object_set_new(g3J, "length", json_integer(grooveVoice3.length));
+            json_t* g3VelJ = json_array();
+            json_t* g3AccJ = json_array();
+            for (int j = 0; j < grooveVoice3.length; j++) {
+                json_array_append_new(g3VelJ, json_real(grooveVoice3.velocities[j]));
+                json_array_append_new(g3AccJ, json_boolean(grooveVoice3.accents[j]));
+            }
+            json_object_set_new(g3J, "velocities", g3VelJ);
+            json_object_set_new(g3J, "accents", g3AccJ);
+            json_object_set_new(rootJ, "grooveVoice3", g3J);
+        }
+
+        // Save change detection state to prevent regeneration on undo
+        json_t* lastStylesJ = json_array();
+        json_t* lastDensitiesJ = json_array();
+        json_t* lastLengthsJ = json_array();
+        json_t* roleLengthsJ = json_array();
+        for (int i = 0; i < 4; i++) {
+            json_array_append_new(lastStylesJ, json_integer(lastStyles[i]));
+            json_array_append_new(lastDensitiesJ, json_real(lastDensities[i]));
+            json_array_append_new(lastLengthsJ, json_integer(lastLengths[i]));
+            json_array_append_new(roleLengthsJ, json_integer(roleLengths[i]));
+        }
+        json_object_set_new(rootJ, "lastStyles", lastStylesJ);
+        json_object_set_new(rootJ, "lastDensities", lastDensitiesJ);
+        json_object_set_new(rootJ, "lastLengths", lastLengthsJ);
+        json_object_set_new(rootJ, "roleLengths", roleLengthsJ);
+        json_object_set_new(rootJ, "lastVariation", json_real(lastVariation));
+
         return rootJ;
     }
 
     void dataFromJson(json_t* rootJ) override {
-json_t* barJ = json_object_get(rootJ, "currentBar");
-        if (barJ) currentBar = json_integer_value(barJ);
+        json_t* barJ = json_object_get(rootJ, "currentBar");
+        if (barJ) currentBar = json_is_integer(barJ)
+            ? (int)std::max<json_int_t>(0, std::min<json_int_t>(json_integer_value(barJ), urvcv::kVcvBars - 1)) : 0;
         json_t* ppqnJ = json_object_get(rootJ, "ppqn");
         if (ppqnJ) ppqn = json_integer_value(ppqnJ);
+        if (ppqn != 1 && ppqn != 2 && ppqn != 4) ppqn = 4;
+        const bool oldSave = !json_object_get(rootJ, "urSaveVersion");
+        loadingOldSave = oldSave;   // the knob values that follow use the old ranges
+        // 2026-12-09: patterns / last* / seeds / GROOVE voice 3 are worker data. Load restores
+        // them and publishes without regenerating (AU setFullState); an unusable pattern block
+        // asks the worker for a full regeneration (loadRegenPending -> GENERATE request).
+        urvcv::VcvGenGuard genLock(genMutex);
+
+        // Load randomExclude settings
+        json_t* excludeJ = json_object_get(rootJ, "randomExclude");
+        if (excludeJ && json_is_array(excludeJ)) {
+            for (int i = 0; i < 4 && i < (int)json_array_size(excludeJ); i++) {
+                randomExclude[i] = json_boolean_value(json_array_get(excludeJ, i));
+            }
+        }
+
+        // Load patterns for undo support
+        // AU ur_snapshot_sanitize / restore (UniversalRhythmAU.mm): an unusable pattern block
+        // (missing, not an array, fewer than 8 patterns, an entry that is not an object)
+        // is regenerated from the restored parameters; usable fields are clamped.
+        json_t* patternsJ = json_object_get(rootJ, "patterns");
+        if (!patternsJ || !json_is_array(patternsJ) || json_array_size(patternsJ) < 8) {
+            loadRegenPending = true;
+        }
+        if (patternsJ && json_is_array(patternsJ)) {
+            for (int i = 0; i < 8 && i < (int)json_array_size(patternsJ); i++) {
+                json_t* patternJ = json_array_get(patternsJ, i);
+                if (!patternJ || !json_is_object(patternJ)) {
+                    loadRegenPending = true;
+                    continue;
+                }
+
+                // Length = steps in one bar: missing / not an integer = 16; clamped to 1...16
+                // (AU roleLength 1...UR_MAX_LENGTH; saves with length > 16 keep the first
+                // 16 cells, the same cells playback already read through roleLengths).
+                json_t* lengthJ = json_object_get(patternJ, "length");
+                int length = (lengthJ && json_is_integer(lengthJ))
+                    ? (int)std::max<json_int_t>(UR_MIN_LENGTH, std::min<json_int_t>(json_integer_value(lengthJ), UR_MAX_LENGTH))
+                    : 16;
+                patterns.patterns[i] = WorldRhythm::Pattern(length);
+
+                json_t* velocitiesJ = json_object_get(patternJ, "velocities");
+                if (velocitiesJ && json_is_array(velocitiesJ)) {
+                    for (int j = 0; j < length && j < (int)json_array_size(velocitiesJ); j++) {
+                        patterns.patterns[i].velocities[j] = json_real_value(json_array_get(velocitiesJ, j));
+                    }
+                }
+
+                json_t* accentsJ = json_object_get(patternJ, "accents");
+                if (accentsJ && json_is_array(accentsJ)) {
+                    for (int j = 0; j < length && j < (int)json_array_size(accentsJ); j++) {
+                        patterns.patterns[i].accents[j] = json_boolean_value(json_array_get(accentsJ, j));
+                    }
+                }
+
+                // Update roleLengths to match loaded patterns
+                int role = i / 2;
+                if (role < 4) {
+                    roleLengths[role] = length;
+                }
+            }
+        }
+
+        // Restore change detection state to prevent regeneration on undo
+        // Must be outside the patterns block so it always runs
+        json_t* lastStylesJ = json_object_get(rootJ, "lastStyles");
+        json_t* lastDensitiesJ = json_object_get(rootJ, "lastDensities");
+        json_t* lastLengthsJ = json_object_get(rootJ, "lastLengths");
+        json_t* lastVariationJ = json_object_get(rootJ, "lastVariation");
+
+        if (lastStylesJ && json_is_array(lastStylesJ)) {
+            for (int i = 0; i < 4 && i < (int)json_array_size(lastStylesJ); i++) {
+                // Not an integer = -1 (default: regenerate that role); range -1...1000 before
+                // the old-save migration (every old index >= 7 migrates the same way).
+                json_t* styleJ = json_array_get(lastStylesJ, i);
+                lastStyles[i] = json_is_integer(styleJ)
+                    ? (int)std::max<json_int_t>(-1, std::min<json_int_t>(json_integer_value(styleJ), 1000)) : -1;
+                if (oldSave && lastStyles[i] >= 0) lastStyles[i] = urvcv::migrateOldStyle(lastStyles[i]);
+                if (lastStyles[i] >= UR_NUM_STYLES) lastStyles[i] = UR_NUM_STYLES - 1;
+            }
+        }
+        if (lastDensitiesJ && json_is_array(lastDensitiesJ)) {
+            for (int i = 0; i < 4 && i < (int)json_array_size(lastDensitiesJ); i++) {
+                lastDensities[i] = json_real_value(json_array_get(lastDensitiesJ, i));
+            }
+        }
+        if (lastLengthsJ && json_is_array(lastLengthsJ)) {
+            for (int i = 0; i < 4 && i < (int)json_array_size(lastLengthsJ); i++) {
+                // Only 1...16 can match a LENGTH value; anything else (old > 16, wrong type)
+                // = -1 (default), which regenerates that role exactly as the raw value did.
+                json_t* lenJ = json_array_get(lastLengthsJ, i);
+                json_int_t len = json_is_integer(lenJ) ? json_integer_value(lenJ) : -1;
+                lastLengths[i] = (len >= UR_MIN_LENGTH && len <= UR_MAX_LENGTH) ? (int)len : -1;
+            }
+        }
+        if (lastVariationJ) {
+            lastVariation = json_real_value(lastVariationJ);
+        }
+
+        // Restore roleLengths
+        json_t* roleLengthsJ = json_object_get(rootJ, "roleLengths");
+        if (roleLengthsJ && json_is_array(roleLengthsJ)) {
+            for (int i = 0; i < 4 && i < (int)json_array_size(roleLengthsJ); i++) {
+                // Not an integer = keep the length taken from the pattern; clamped below.
+                json_t* rlJ = json_array_get(roleLengthsJ, i);
+                if (json_is_integer(rlJ))
+                    roleLengths[i] = (int)std::max<json_int_t>(UR_MIN_LENGTH, std::min<json_int_t>(json_integer_value(rlJ), UR_MAX_LENGTH));
+            }
+        }
+        for (int r = 0; r < 4; r++) {
+            roleLengths[r] = clamp(roleLengths[r], UR_MIN_LENGTH, UR_MAX_LENGTH);
+            player.lastLen[r] = roleLengths[r];
+        }
+
+        // Fill seeds (states without them play seed 0 = the original fixed draw)
+        ur_fillseeds_init_vcv();
+        json_t* seedsJ = json_object_get(rootJ, "fillSeeds");
+        if (seedsJ) {
+            urvcv::URFillSeeds s;
+            urvcv::ur_fillseeds_init(&s);
+            json_t* vJ = json_object_get(seedsJ, "version");
+            s.version = vJ ? (uint32_t)json_integer_value(vJ) : 0u;
+            json_t* gJ = json_object_get(seedsJ, "global");
+            if (gJ) s.globalSeed = (uint32_t)json_integer_value(gJ);
+            json_t* lfJ = json_object_get(seedsJ, "lastFill");
+            if (lfJ) s.lastFill = (float)json_number_value(lfJ);
+            json_t* roleJ = json_object_get(seedsJ, "role");
+            json_t* roleFillJ = json_object_get(seedsJ, "lastRoleFill");
+            for (int r = 0; r < 4; r++) {
+                if (roleJ && r < (int)json_array_size(roleJ))
+                    s.roleSeed[r] = (uint32_t)json_integer_value(json_array_get(roleJ, r));
+                if (roleFillJ && r < (int)json_array_size(roleFillJ))
+                    s.lastRoleFill[r] = (float)json_number_value(json_array_get(roleFillJ, r));
+            }
+            if (urvcv::ur_fillseeds_sanitize(&s)) genPlayer.seeds = s;
+        }
+
+        // GROOVE voice 3: saved key, or (saves before 2026-12-09) generated from the restored
+        // GROOVE settings on its own generator (voices 1-2 of every role untouched).
+        json_t* g3J = json_object_get(rootJ, "grooveVoice3");
+        if (g3J && json_is_object(g3J)) {
+            json_t* g3LenJ = json_object_get(g3J, "length");
+            int g3Len = (g3LenJ && json_is_integer(g3LenJ))
+                ? (int)std::max<json_int_t>(UR_MIN_LENGTH, std::min<json_int_t>(json_integer_value(g3LenJ), UR_MAX_LENGTH))
+                : roleLengths[2];
+            grooveVoice3 = WorldRhythm::Pattern(g3Len);
+            json_t* g3VelJ = json_object_get(g3J, "velocities");
+            if (g3VelJ && json_is_array(g3VelJ)) {
+                for (int j = 0; j < g3Len && j < (int)json_array_size(g3VelJ); j++)
+                    grooveVoice3.velocities[j] = json_real_value(json_array_get(g3VelJ, j));
+            }
+            json_t* g3AccJ = json_object_get(g3J, "accents");
+            if (g3AccJ && json_is_array(g3AccJ)) {
+                for (int j = 0; j < g3Len && j < (int)json_array_size(g3AccJ); j++)
+                    grooveVoice3.accents[j] = json_boolean_value(json_array_get(g3AccJ, j));
+            }
+        } else {
+            regenerateGrooveVoice3Only();
+        }
+
+        // Rebuild the base snapshot from the restored one-bar patterns, hand it to the audio side
+        genPlayer.buildBase(patterns.patterns, roleLengths, 0xFu, timelineStyleSwing(), &grooveVoice3);
+        publishLocked();
     }
+
+    /// GROOVE voice 3 alone from the current GROOVE settings (old saves without the key).
+    void regenerateGrooveVoice3Only() {
+        const int pub = (lastStyles[2] >= 0) ? clamp(lastStyles[2], 0, UR_NUM_STYLES - 1) : readRoleStyle(2);
+        const int sIdx = urvcv::ur_style_internal_index(pub);
+        const int len = clamp(roleLengths[2], UR_MIN_LENGTH, UR_MAX_LENGTH);
+        const float d = lastDensities[2];
+        if (d < 0.01f) {
+            grooveVoice3 = WorldRhythm::Pattern(len);
+            return;
+        }
+        makeGenerator().generateGrooveThirdVoice(2, *WorldRhythm::STYLES[sIdx], sIdx, len, d,
+                                                 urvcv::VcvGenerator::kGenerationVariation);
+    }
+
+    void ur_fillseeds_init_vcv() {
+        urvcv::ur_fillseeds_init(&genPlayer.seeds);
+        genPlayer.dirty = true;
+    }
+
+    // onRandomize: First let VCV randomize all params, then regenerate patterns.
+    // For Random Exclusive roles, save patterns/params before randomization and restore after.
+    void onRandomize(const RandomizeEvent& e) override {
+        urvcv::VcvGenGuard genLock(genMutex);   // 2026-12-09: worker data below
+        // Save excluded roles' patterns, params, and mix BEFORE randomization
+        WorldRhythm::Pattern savedPatterns[8];
+        WorldRhythm::Pattern savedGrooveVoice3 = grooveVoice3;
+        int savedLastStyles[4] = {-1, -1, -1, -1};
+        float savedLastDensities[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+        int savedLastLengths[4] = {-1, -1, -1, -1};
+        float savedMix[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (int role = 0; role < 4; role++) {
+            if (randomExclude[role]) {
+                savedPatterns[role * 2] = patterns.patterns[role * 2];
+                savedPatterns[role * 2 + 1] = patterns.patterns[role * 2 + 1];
+                savedLastStyles[role] = lastStyles[role];
+                savedLastDensities[role] = lastDensities[role];
+                savedLastLengths[role] = lastLengths[role];
+                savedMix[role] = params[TIMELINE_MIX_PARAM + role].getValue();
+            }
+        }
+
+        // Let VCV randomize all params
+        Module::onRandomize(e);
+
+        // Restore excluded roles' params from cache (captured before randomization)
+        for (int role = 0; role < 4; role++) {
+            if (randomExclude[role]) {
+                int baseParam = role * 5;
+                for (int p = 0; p < 5; p++) {
+                    params[TIMELINE_STYLE_PARAM + baseParam + p].setValue(cachedRoleParams[role][p]);
+                }
+                params[TIMELINE_MIX_PARAM + role].setValue(savedMix[role]);
+            }
+        }
+
+        // Regenerate patterns with randomized params
+        regenerateAllPatternsInterlocked();
+
+
+        // Restore excluded roles' patterns
+        for (int role = 0; role < 4; role++) {
+            if (randomExclude[role]) {
+                patterns.patterns[role * 2] = savedPatterns[role * 2];
+                patterns.patterns[role * 2 + 1] = savedPatterns[role * 2 + 1];
+                lastStyles[role] = savedLastStyles[role];
+                lastDensities[role] = savedLastDensities[role];
+                lastLengths[role] = savedLastLengths[role];
+                roleLengths[role] = clamp(savedPatterns[role * 2].length, UR_MIN_LENGTH, UR_MAX_LENGTH);
+                if (role == 2) grooveVoice3 = savedGrooveVoice3;
+            }
+        }
+        genPlayer.buildBase(patterns.patterns, roleLengths, 0xFu, timelineStyleSwing(), &grooveVoice3);
+        publishLocked();
+    }
+
+    // Last member: destroyed first, before the data its task uses.
+    urvcv::VcvTickThread genThread{this};
 };
+
+// ============================================================================
+// Style name draw implementation
+// ============================================================================
+
+void URStyleNameDisplay::draw(const DrawArgs &args) {
+    NVGcolor color = nvgRGB(255, 255, 255);  // Default white
+    const char* styleName = "W.African";  // Default
+
+    if (module) {
+        int baseParam = roleIndex * 5;
+        float styleValue = module->params[UniversalRhythm::TIMELINE_STYLE_PARAM + baseParam].getValue();
+        // v2.3.7: Also read CV input so text updates when CV changes
+        if (module->inputs[UniversalRhythm::TIMELINE_STYLE_CV_INPUT + roleIndex * 4].isConnected()) {
+            styleValue += module->inputs[UniversalRhythm::TIMELINE_STYLE_CV_INPUT + roleIndex * 4].getVoltage();
+        }
+        int styleIndex = static_cast<int>(styleValue);
+        styleIndex = clamp(styleIndex, 0, UR_NUM_STYLES - 1);
+        color = STYLE_COLORS[styleIndex];
+        styleName = STYLE_NAMES[styleIndex];
+    }
+
+    nvgFontSize(args.vg, fontSize);
+    nvgFontFaceId(args.vg, APP->window->uiFont->handle);
+    nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+
+    // MetaModule draws text fully opaque, so the translucent shadow of the VCV version is left out.
+    nvgFillColor(args.vg, color);
+    nvgText(args.vg, box.size.x / 2.f, box.size.y / 2.f, styleName, NULL);
+}
 
 // ============================================================================
 // Pattern Display Widget
 // ============================================================================
+
+namespace {
+struct URPatternDisplay : TransparentWidget {
+    UniversalRhythm* module = nullptr;
+
+    void draw(const DrawArgs& args) override {
+        nvgBeginPath(args.vg);
+        nvgRoundedRect(args.vg, 0, 0, box.size.x, box.size.y, 2.0f);
+        nvgFillColor(args.vg, nvgRGB(25, 25, 25));
+        nvgFill(args.vg);
+
+        if (!module) return;
+
+        // Safety check: ensure params vector is initialized
+        if (module->params.empty()) return;
+
+        float rowHeight = box.size.y / 8.0f;
+
+        // Get colors from each role's style (2 voices per role, secondary is slightly dimmer)
+        NVGcolor colors[8];
+        for (int role = 0; role < 4; role++) {
+            int baseParam = role * 5;
+            int paramIdx = UniversalRhythm::TIMELINE_STYLE_PARAM + baseParam;
+            // Safety check for param index
+            if (paramIdx < 0 || paramIdx >= static_cast<int>(module->params.size())) continue;
+            int styleIndex = static_cast<int>(module->params[paramIdx].getValue());
+            styleIndex = clamp(styleIndex, 0, UR_NUM_STYLES - 1);
+            NVGcolor baseColor = STYLE_COLORS[styleIndex];
+            colors[role * 2] = baseColor;  // Primary voice - full color
+            // Secondary voice - slightly dimmer
+            colors[role * 2 + 1] = nvgRGBA(baseColor.r * 255 * 0.7f, baseColor.g * 255 * 0.7f, baseColor.b * 255 * 0.7f, 200);
+        }
+
+        // Draw patterns (each role may have different length)
+        // Display order (top to bottom): Lead, Groove, Timeline, Foundation (frequency high to low)
+        // Role indices: 0=Timeline, 1=Foundation, 2=Groove, 3=Lead
+        // Display row mapping: row 0-1 = Lead(3), row 2-3 = Groove(2), row 4-5 = Timeline(0), row 6-7 = Foundation(1)
+        const int displayToRole[4] = {3, 2, 0, 1};  // Lead, Groove, Timeline, Foundation
+
+        for (int displayRow = 0; displayRow < 4; displayRow++) {
+            int role = displayToRole[displayRow];
+            int length = module->roleLengths[role];
+
+            // Safety check: skip if length is invalid (prevents division by zero and inf)
+            if (length <= 0 || length > 64) continue;
+
+            int step = module->currentSteps[role];
+            // Clamp step to valid range
+            step = clamp(step, 0, length - 1);
+
+            float stepWidth = box.size.x / length;
+
+            // Current step indicator for this role
+            int baseParam = role * 5;
+            int paramIdx2 = UniversalRhythm::TIMELINE_STYLE_PARAM + baseParam;
+            if (paramIdx2 < 0 || paramIdx2 >= static_cast<int>(module->params.size())) continue;
+            int styleIndex = static_cast<int>(module->params[paramIdx2].getValue());
+            styleIndex = clamp(styleIndex, 0, UR_NUM_STYLES - 1);
+            NVGcolor stepColor = STYLE_COLORS[styleIndex];
+            nvgBeginPath(args.vg);
+            nvgRect(args.vg, step * stepWidth, displayRow * rowHeight * 2, stepWidth, rowHeight * 2);
+            nvgFillColor(args.vg, nvgRGBA(stepColor.r * 255, stepColor.g * 255, stepColor.b * 255, 60));
+            nvgFill(args.vg);
+
+            // Draw two voices for this role
+            for (int voiceIdx = 0; voiceIdx < 2; voiceIdx++) {
+                int v = role * 2 + voiceIdx;
+                float y = (displayRow * 2 + voiceIdx) * rowHeight + rowHeight / 2.0f;
+
+                // Safety check: ensure pattern is valid
+                if (v < 0 || v >= 8) continue;
+                // 2026-12-08: show the composed bar that plays (phrase overlay + fill)
+                int bar = clamp(module->currentBar, 0, UR_MAX_BARS - 1);
+                int slot = urvcv::ur_voice_slot(role, voiceIdx);
+                if (slot < 0) continue;
+                int patternLength = std::min(length, UR_MAX_STEPS);
+
+                for (int i = 0; i < patternLength; i++) {
+                    float vel = module->player.play.velocity[bar][slot][i];
+                    if (vel > 0.0f) {
+                        vel = std::min(vel, 1.0f);
+                        float x = i * stepWidth + stepWidth / 2.0f;
+                        float radius = 1.5f + vel * 1.5f;
+
+                        nvgBeginPath(args.vg);
+                        nvgCircle(args.vg, x, y, radius);
+                        nvgFillColor(args.vg, colors[v]);
+                        nvgFill(args.vg);
+                    }
+                }
+            }
+        }
+    }
+};
+} // anonymous namespace
 
 // ============================================================================
 // Module Widget - 40HP
@@ -1857,60 +1903,67 @@ struct UniversalRhythmWidget : ModuleWidget {
     UniversalRhythmWidget(UniversalRhythm* module) {
         setModule(module);
         setPanel(createPanel(asset::plugin(pluginInstance, "UniversalRhythm.png")));
+
         box.size = Vec(40 * RACK_GRID_WIDTH, RACK_GRID_HEIGHT);
+
+        // Title (MADDY+ style - left aligned with spacing)
+
+        // Pattern display
+        {
+            URPatternDisplay* display = new URPatternDisplay();
+            display->box.pos = Vec(15, 42);
+            display->box.size = Vec(box.size.x - 30, 50);
+            display->module = module;
+            addChild(display);
+        }
 
         // Clock / Reset / Regen inputs (+2px down)
         float ctrlY = 120;  // +2px more
-        float ctrlLabelY = 101;  // Labels stay fixed
         float ctrlSpacing = 38;  // More spacing for labels
 
         // Labels centered over inputs (adjust X position)
-addInput(createInputCentered<PJ301MPort>(Vec(25, ctrlY + 5), module, UniversalRhythm::CLOCK_INPUT));
+        addInput(createInputCentered<PJ301MPort>(Vec(25, ctrlY + 5), module, UniversalRhythm::CLOCK_INPUT));
         addChild(createLightCentered<SmallLight<YellowLight>>(Vec(37, ctrlY - 2), module, UniversalRhythm::CLOCK_LIGHT));
 
         // Reset button (where RESET input used to be)
-addParam(createParamCentered<VCVButton>(Vec(25 + ctrlSpacing, ctrlY + 5), module, UniversalRhythm::RESET_BUTTON_PARAM));
+        addParam(createParamCentered<VCVButton>(Vec(25 + ctrlSpacing, ctrlY + 5), module, UniversalRhythm::RESET_BUTTON_PARAM));
         // Reset input moved to right of button
         addInput(createInputCentered<PJ301MPort>(Vec(48 + ctrlSpacing, ctrlY + 5), module, UniversalRhythm::RESET_INPUT));
 
-addParam(createParamCentered<VCVButton>(Vec(25 + ctrlSpacing * 2 + 10, ctrlY + 5), module, UniversalRhythm::REGENERATE_PARAM));
+        addParam(createParamCentered<VCVButton>(Vec(25 + ctrlSpacing * 2 + 10, ctrlY + 5), module, UniversalRhythm::REGENERATE_PARAM));
         addInput(createInputCentered<PJ301MPort>(Vec(48 + ctrlSpacing * 2 + 10, ctrlY + 5), module, UniversalRhythm::REGENERATE_INPUT));
 
         // Global parameters (right side of control row) - shifted right
         float globalX = 175;
         float globalSpacing = 35;
-addParam(createParamCentered<RoundSmallBlackKnob>(Vec(globalX, ctrlY + 5), module, UniversalRhythm::VARIATION_PARAM));
+        addParam(createParamCentered<RoundSmallBlackKnob>(Vec(globalX, ctrlY + 5), module, UniversalRhythm::VARIATION_PARAM));
 
         globalX += globalSpacing;
-addParam(createParamCentered<RoundSmallBlackKnob>(Vec(globalX, ctrlY + 5), module, UniversalRhythm::HUMANIZE_PARAM));
+        // 2026-12-08: GHOST takes former HUMANIZE slot
+        addParam(createParamCentered<RoundSmallBlackKnob>(Vec(globalX, ctrlY + 5), module, UniversalRhythm::GHOST_PARAM));
 
         globalX += globalSpacing;
-addParam(createParamCentered<RoundSmallBlackKnob>(Vec(globalX, ctrlY + 5), module, UniversalRhythm::SWING_PARAM));
+        addParam(createParamCentered<RoundSmallBlackKnob>(Vec(globalX, ctrlY + 5), module, UniversalRhythm::SWING_PARAM));
 
         globalX += globalSpacing;
-addParam(createParamCentered<RoundSmallBlackKnob>(Vec(globalX, ctrlY + 5), module, UniversalRhythm::REST_PARAM));
+        addParam(createParamCentered<RoundSmallBlackKnob>(Vec(globalX, ctrlY + 5), module, UniversalRhythm::REST_PARAM));
         addInput(createInputCentered<PJ301MPort>(Vec(globalX + 25, ctrlY + 5), module, UniversalRhythm::REST_CV_INPUT));
 
         // Fill section (REST CV input X + 35)
         float fillX = globalX + 25 + 35;  // REST CV input + 35
-addParam(createParamCentered<RoundSmallBlackKnob>(Vec(fillX, ctrlY + 5), module, UniversalRhythm::FILL_PARAM));
-        addInput(createInputCentered<PJ301MPort>(Vec(fillX + 25, ctrlY + 5), module, UniversalRhythm::FILL_INPUT));
+        addParam(createParamCentered<RoundSmallBlackKnob>(Vec(fillX, ctrlY + 5), module, UniversalRhythm::FILL_PARAM));
+        // 2026-12-08: FILL_INPUT has no function; jack removed from panel (same as AU).
+        // Enum entry kept for old patch compatibility; configInput removed.
 
-        // Articulation section
-        float artX = fillX + 25 + 35;  // FILL CV input + 35
-addParam(createParamCentered<RoundSmallBlackKnob>(Vec(artX, ctrlY + 5), module, UniversalRhythm::ARTICULATION_PARAM));
+        // Accent / Spread section (Uses same style as SPREAD: WhiteKnob)
+        float artX = fillX + globalSpacing;  // FILL knob + 35 (FILL CV jack removed)
+        // 2026-12-08: ACCENT takes former ARTICULATION slot
+        addParam(createParamCentered<RoundBlackKnob>(Vec(artX, ctrlY + 5), module, UniversalRhythm::ACCENT_PROB_PARAM));
 
-        artX += 33;
-addParam(createParamCentered<RoundSmallBlackKnob>(Vec(artX, ctrlY + 5), module, UniversalRhythm::GHOST_PARAM));
-
-        artX += 33;
-addParam(createParamCentered<RoundSmallBlackKnob>(Vec(artX, ctrlY + 5), module, UniversalRhythm::ACCENT_PROB_PARAM));
-
-        artX += 43;  // +10px extra spacing before SPREAD
-addParam(createParamCentered<RoundBlackKnob>(Vec(artX, ctrlY + 5), module, UniversalRhythm::SPREAD_PARAM));
+        artX += 43;  // Spacing before SPREAD
+        addParam(createParamCentered<RoundBlackKnob>(Vec(artX, ctrlY + 5), module, UniversalRhythm::SPREAD_PARAM));
 
         // Separators (at vertical separator top position Y=151)
-// Below global controls
 
         // ===== Per-Role Section =====
         float roleY = 180;  // +10px more
@@ -1924,44 +1977,49 @@ addParam(createParamCentered<RoundBlackKnob>(Vec(artX, ctrlY + 5), module, Unive
         // Role indices: 0=Timeline, 1=Foundation, 2=Groove, 3=Lead
         // UI position mapping: pos 0 = Foundation(1), pos 1 = Timeline(0), pos 2 = Groove(2), pos 3 = Lead(3)
         const int uiToRole[4] = {1, 0, 2, 3};  // Foundation, Timeline, Groove, Lead
-        const char* roleNames[4] = {"FOUNDATION", "TIMELINE", "GROOVE", "LEAD"};
-        NVGcolor white = nvgRGB(255, 255, 255);
 
         for (int uiPos = 0; uiPos < 4; uiPos++) {
             int role = uiToRole[uiPos];
             float x = roleStartX + uiPos * roleSpacing;
             int baseParam = role * 5;  // 5 params per role
 
+            // Role name - dynamic color based on style (Y-3 more)
+
+            // Style name display below role title (2x size = 16f, Y-3 more)
+            URStyleNameDisplay* styleDisplay = new URStyleNameDisplay(Vec(x - 40, roleY - 9), Vec(80, 14), role, 16.f);
+            styleDisplay->module = module;
+            addChild(styleDisplay);
+
             // Left column: STY, DNS, LEN with CV inputs
             float leftCol = x - 45 - 4 - 4;  // X-8 total
 
             // Style (label above knob) - Y+6
-addParam(createParamCentered<RoundBlackKnob>(Vec(leftCol, roleY + 8 + labelToKnob), module,
+            addParam(createParamCentered<RoundBlackKnob>(Vec(leftCol, roleY + 8 + labelToKnob), module,
                      UniversalRhythm::TIMELINE_STYLE_PARAM + baseParam));
             addInput(createInputCentered<PJ301MPort>(Vec(leftCol + 28, roleY + 8 + labelToKnob), module,
                      UniversalRhythm::TIMELINE_STYLE_CV_INPUT + role * 4));
 
             // Density (label above knob) - Y+3
-addParam(createParamCentered<RoundBlackKnob>(Vec(leftCol, roleY + 5 + knobVSpacing + labelToKnob), module,
+            addParam(createParamCentered<RoundBlackKnob>(Vec(leftCol, roleY + 5 + knobVSpacing + labelToKnob), module,
                      UniversalRhythm::TIMELINE_DENSITY_PARAM + baseParam));
             addInput(createInputCentered<PJ301MPort>(Vec(leftCol + 28, roleY + 5 + knobVSpacing + labelToKnob), module,
                      UniversalRhythm::TIMELINE_DENSITY_CV_INPUT + role * 4));
 
             // Length (label above knob)
-addParam(createParamCentered<RoundBlackKnob>(Vec(leftCol, roleY + 2 + knobVSpacing * 2 + labelToKnob), module,
+            addParam(createParamCentered<RoundBlackKnob>(Vec(leftCol, roleY + 2 + knobVSpacing * 2 + labelToKnob), module,
                      UniversalRhythm::TIMELINE_LENGTH_PARAM + baseParam));
 
             // Right column: FRQ, DEC with CV inputs
             float rightCol = x + 15;  // X-10 for new CV inputs
 
             // Freq (label above knob) - Y+6
-addParam(createParamCentered<RoundSmallBlackKnob>(Vec(rightCol, roleY + 8 + labelToKnob), module,
+            addParam(createParamCentered<RoundSmallBlackKnob>(Vec(rightCol, roleY + 8 + labelToKnob), module,
                      UniversalRhythm::TIMELINE_FREQ_PARAM + baseParam));
             addInput(createInputCentered<PJ301MPort>(Vec(rightCol + 28, roleY + 8 + labelToKnob), module,
                      UniversalRhythm::TIMELINE_FREQ_CV_INPUT + role * 4));
 
             // Decay (label above knob) - Y+3
-addParam(createParamCentered<RoundSmallBlackKnob>(Vec(rightCol, roleY + 5 + knobVSpacing + labelToKnob), module,
+            addParam(createParamCentered<RoundSmallBlackKnob>(Vec(rightCol, roleY + 5 + knobVSpacing + labelToKnob), module,
                      UniversalRhythm::TIMELINE_DECAY_PARAM + baseParam));
             addInput(createInputCentered<PJ301MPort>(Vec(rightCol + 28, roleY + 5 + knobVSpacing + labelToKnob), module,
                      UniversalRhythm::TIMELINE_DECAY_CV_INPUT + role * 4));
@@ -1972,33 +2030,32 @@ addParam(createParamCentered<RoundSmallBlackKnob>(Vec(rightCol, roleY + 5 + knob
             float row3ElementY = row3LabelY + labelToKnob;
 
             // EXT IN 1 at leftCol + 28 + 12 position (compensate for leftCol X-8)
-addInput(createInputCentered<PJ301MPort>(Vec(leftCol + 28 + 12, row3ElementY), module,
+            addInput(createInputCentered<PJ301MPort>(Vec(leftCol + 28 + 12, row3ElementY), module,
                      UniversalRhythm::TIMELINE_AUDIO_INPUT_1 + role * 2));
 
             // MIX at rightCol position (same X as Decay knob) - 0=internal, 1=external
-addParam(createParamCentered<RoundSmallBlackKnob>(Vec(rightCol, row3ElementY), module,
+            addParam(createParamCentered<RoundSmallBlackKnob>(Vec(rightCol, row3ElementY), module,
                      UniversalRhythm::TIMELINE_MIX_PARAM + role));
 
             // EXT IN 2 at rightCol + 28 position (same X as Decay CV input)
-addInput(createInputCentered<PJ301MPort>(Vec(rightCol + 28, row3ElementY), module,
+            addInput(createInputCentered<PJ301MPort>(Vec(rightCol + 28, row3ElementY), module,
                      UniversalRhythm::TIMELINE_AUDIO_INPUT_2 + role * 2));
         }
 
         // Vertical separators between roles
         for (int r = 0; r < 3; r++) {
-            float sepX = (r + 1) * roleSpacing;
-}
+        }
 
         // ===== White Output Area at Y=330 (MADDY+ style) =====
-// Output layout: ~598px total
+
+        // Output layout: ~598px total
         // Left labels (40px) + 8 voices x 4 outputs + gaps + MIX
-        NVGcolor labelColor = nvgRGB(255, 133, 133);  // MADDY+ pink labels
         float row1Y = 343;
         float row2Y = 368;
-        float mixY = (row1Y + row2Y) / 2;  // Centered between two rows (355.5)
 
         // Left side labels (type indicators) - 40px width
-// 8 voices: each voice has 4 outputs (AUD, GATE on row1; CV, ACC on row2)
+
+        // 8 voices: each voice has 4 outputs (AUD, GATE on row1; CV, ACC on row2)
         // Port spacing within voice: 30px (26+4), voice name centered above
         float voiceStartX = 50;  // After label area (40px + margin)
         float portSpacing = 30;  // AUD to GATE, CV to ACC
@@ -2006,7 +2063,6 @@ addInput(createInputCentered<PJ301MPort>(Vec(rightCol + 28, row3ElementY), modul
         float voiceGap = 8 - 2;  // Gap between voices, X-2 as requested
 
         // Voice display order matches role UI order: Foundation, Timeline, Groove, Lead
-        const char* voiceNames[8] = {"FD1", "FD2", "TL1", "TL2", "GR1", "GR2", "LD1", "LD2"};
         // Voice index mapping: UI position to actual voice index
         // Role indices: 0=Timeline, 1=Foundation, 2=Groove, 3=Lead
         // UI order: Foundation(1), Timeline(0), Groove(2), Lead(3)
@@ -2017,7 +2073,8 @@ addInput(createInputCentered<PJ301MPort>(Vec(rightCol + 28, row3ElementY), modul
             int actualVoice = voiceUIToActual[i];  // Map UI position to actual voice index
 
             // Voice name label (centered above the two ports, same Y as MIX output)
-// Row 1: AUD output, GATE output
+
+            // Row 1: AUD output, GATE output
             addOutput(createOutputCentered<PJ301MPort>(Vec(voiceX, row1Y), module, UniversalRhythm::VOICE1_AUDIO_OUTPUT + actualVoice));
             addOutput(createOutputCentered<PJ301MPort>(Vec(voiceX + portSpacing, row1Y), module, UniversalRhythm::VOICE1_GATE_OUTPUT + actualVoice));
 
@@ -2028,13 +2085,13 @@ addInput(createInputCentered<PJ301MPort>(Vec(rightCol + 28, row3ElementY), modul
 
         // MIX L/R outputs at the end (vertically stacked)
         float mixOutputX = voiceStartX + 8 * (voiceWidth + voiceGap) + 1;  // Output X position
-        float mixLabelCenterX = mixOutputX - 18;  // Label center X (left of outputs)
         // MIX label - box.pos.x = centerX - box.size.x/2 for proper centering
-// MIX outputs
+        // MIX outputs
         addOutput(createOutputCentered<PJ301MPort>(Vec(mixOutputX, row1Y), module, UniversalRhythm::MIX_L_OUTPUT));
         addOutput(createOutputCentered<PJ301MPort>(Vec(mixOutputX, row2Y), module, UniversalRhythm::MIX_R_OUTPUT));
     }
-void appendContextMenu(ui::Menu* menu) override {
+
+    void appendContextMenu(ui::Menu* menu) override {
         UniversalRhythm* module = dynamic_cast<UniversalRhythm*>(this->module);
         if (!module) return;
 
@@ -2057,8 +2114,23 @@ void appendContextMenu(ui::Menu* menu) override {
                 ));
             }
         ));
-}
+
+        // Random Exclusive menu - roles excluded from Cmd+R randomization
+        // Display order matches panel: Lead, Groove, Timeline, Foundation (top to bottom)
+        menu->addChild(createSubmenuItem("Random Exclusive", "",
+            [=](Menu* menu) {
+                const int displayOrder[4] = {3, 2, 0, 1};  // Lead, Groove, Timeline, Foundation
+                const char* roleNames[4] = {"Timeline", "Foundation", "Groove", "Lead"};
+                for (int d = 0; d < 4; d++) {
+                    int i = displayOrder[d];
+                    menu->addChild(createCheckMenuItem(roleNames[i], "",
+                        [=]() { return module->randomExclude[i]; },
+                        [=]() { module->randomExclude[i] = !module->randomExclude[i]; }
+                    ));
+                }
+            }
+        ));
+    }
 };
 
 Model* modelUniversalRhythm = createModel<UniversalRhythm, UniversalRhythmWidget>("UniversalRhythm");
-

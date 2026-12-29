@@ -48,8 +48,8 @@ struct ExpandedNote {
 
 struct ExpandedHit {
     std::vector<ExpandedNote> notes;
-    OrnamentType ornament;
-    int originalPosition;
+    OrnamentType ornament{};
+    int originalPosition = 0;
 };
 
 // ========================================

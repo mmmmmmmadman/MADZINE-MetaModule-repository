@@ -1,459 +1,38 @@
 #include "plugin.hpp"
 #include <algorithm>
+#include <cmath>
+#include <initializer_list>
 
-// NOTE: MADDYPlusEnhancedTextLabel removed for MetaModule compatibility
-// Labels should be part of the panel PNG
+// 固定容量容器：MetaModule 的 process() 不可配置記憶體，介面與 VCV 版使用的 std::vector 相同
+namespace {
+template <typename T, int CAP>
+struct FixedVec {
+    T data[CAP] = {};
+    int count = 0;
 
-// MADDYPlusStandardBlackKnob now using implementation from widgets/Knobs.hpp
+    FixedVec() {}
+    FixedVec(int n, T value) { for (int i = 0; i < n && i < CAP; i++) push_back(value); }
+    FixedVec(std::initializer_list<T> list) { for (T v : list) push_back(v); }
 
-struct OldMADDYPlusStandardBlackKnob_UNUSED : ParamWidget {
-    bool isDragging = false;
-
-    OldMADDYPlusStandardBlackKnob_UNUSED() {
-        box.size = Vec(26, 26);
-    }
-
-    float getDisplayAngle() {
-        ParamQuantity* pq = getParamQuantity();
-        if (!pq) return 0.0f;
-        float normalizedValue = pq->getScaledValue();
-        return rescale(normalizedValue, 0.0f, 1.0f, -0.75f * M_PI, 0.75f * M_PI);
-    }
-
-    void draw(const DrawArgs& args) override {
-        float radius = box.size.x / 2.0f;
-        float angle = getDisplayAngle();
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, radius, radius, radius - 1);
-        nvgFillColor(args.vg, nvgRGB(30, 30, 30));
-        nvgFill(args.vg);
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, radius, radius, radius - 1);
-        nvgStrokeWidth(args.vg, 1.0f);
-        nvgStrokeColor(args.vg, nvgRGB(100, 100, 100));
-        nvgStroke(args.vg);
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, radius, radius, radius - 4);
-        nvgFillColor(args.vg, nvgRGB(50, 50, 50));
-        nvgFill(args.vg);
-
-        float indicatorLength = radius - 8;
-        float lineX = radius + indicatorLength * std::sin(angle);
-        float lineY = radius - indicatorLength * std::cos(angle);
-
-        nvgBeginPath(args.vg);
-        nvgMoveTo(args.vg, radius, radius);
-        nvgLineTo(args.vg, lineX, lineY);
-        nvgStrokeWidth(args.vg, 2.0f);
-        nvgStrokeColor(args.vg, nvgRGB(255, 255, 255));
-        nvgStroke(args.vg);
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, lineX, lineY, 2.0f);
-        nvgFillColor(args.vg, nvgRGB(255, 255, 255));
-        nvgFill(args.vg);
-    }
-
-    void onButton(const event::Button& e) override {
-        if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT) {
-            isDragging = true;
-            e.consume(this);
-        }
-        else if (e.action == GLFW_RELEASE && e.button == GLFW_MOUSE_BUTTON_LEFT) {
-            isDragging = false;
-        }
-        ParamWidget::onButton(e);
-    }
-
-    void onDragMove(const event::DragMove& e) override {
-        ParamQuantity* pq = getParamQuantity();
-        if (!isDragging || !pq) return;
-
-        float sensitivity = 0.002f;
-        float deltaY = -e.mouseDelta.y;
-        float range = pq->getMaxValue() - pq->getMinValue();
-        float currentValue = pq->getValue();
-        float newValue = clamp(currentValue + deltaY * sensitivity * range, pq->getMinValue(), pq->getMaxValue());
-        pq->setValue(newValue);
-    }
-
-    void onDoubleClick(const event::DoubleClick& e) override {
-        ParamQuantity* pq = getParamQuantity();
-        if (!pq) return;
-        pq->reset();
-        e.consume(this);
-    }
+    void push_back(T value) { if (count < CAP) data[count++] = value; }
+    void clear() { count = 0; }
+    int size() const { return count; }
+    bool empty() const { return count == 0; }
+    T& operator[](int i) { return data[i]; }
+    const T& operator[](int i) const { return data[i]; }
+    T* begin() { return data; }
+    T* end() { return data + count; }
+    const T* begin() const { return data; }
+    const T* end() const { return data + count; }
 };
+} // namespace
 
-// MADDYPlusSnapKnob now using implementation from widgets/Knobs.hpp
-
-struct OldMADDYPlusSnapKnob_UNUSED : ParamWidget {
-    float accumDelta = 0.0f;
-
-    OldMADDYPlusSnapKnob_UNUSED() {
-        box.size = Vec(26, 26);
-    }
-
-    float getDisplayAngle() {
-        ParamQuantity* pq = getParamQuantity();
-        if (!pq) return 0.0f;
-        float normalizedValue = pq->getScaledValue();
-        return rescale(normalizedValue, 0.0f, 1.0f, -0.75f * M_PI, 0.75f * M_PI);
-    }
-
-    void draw(const DrawArgs& args) override {
-        float radius = box.size.x / 2.0f;
-        float angle = getDisplayAngle();
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, radius, radius, radius - 1);
-        nvgFillColor(args.vg, nvgRGB(30, 30, 30));
-        nvgFill(args.vg);
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, radius, radius, radius - 1);
-        nvgStrokeWidth(args.vg, 1.0f);
-        nvgStrokeColor(args.vg, nvgRGB(100, 100, 100));
-        nvgStroke(args.vg);
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, radius, radius, radius - 4);
-        nvgFillColor(args.vg, nvgRGB(130, 130, 130));
-        nvgFill(args.vg);
-
-        float indicatorLength = radius - 8;
-        float lineX = radius + indicatorLength * std::sin(angle);
-        float lineY = radius - indicatorLength * std::cos(angle);
-
-        nvgBeginPath(args.vg);
-        nvgMoveTo(args.vg, radius, radius);
-        nvgLineTo(args.vg, lineX, lineY);
-        nvgStrokeWidth(args.vg, 2.0f);
-        nvgStrokeColor(args.vg, nvgRGB(255, 255, 255));
-        nvgStroke(args.vg);
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, lineX, lineY, 2.0f);
-        nvgFillColor(args.vg, nvgRGB(255, 255, 255));
-        nvgFill(args.vg);
-    }
-
-    void onButton(const event::Button& e) override {
-        if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT) {
-            accumDelta = 0.0f;
-            e.consume(this);
-        }
-        ParamWidget::onButton(e);
-    }
-
-    void onDragMove(const event::DragMove& e) override {
-        ParamQuantity* pq = getParamQuantity();
-        if (!pq) return;
-
-        accumDelta += (e.mouseDelta.x - e.mouseDelta.y);
-        float threshold = 30.0f;
-
-        if (accumDelta >= threshold) {
-            float currentValue = pq->getValue();
-            float newValue = clamp(currentValue + 1.0f, pq->getMinValue(), pq->getMaxValue());
-            pq->setValue(newValue);
-            accumDelta = 0.0f;
-        }
-        else if (accumDelta <= -threshold) {
-            float currentValue = pq->getValue();
-            float newValue = clamp(currentValue - 1.0f, pq->getMinValue(), pq->getMaxValue());
-            pq->setValue(newValue);
-            accumDelta = 0.0f;
-        }
-    }
-
-    void onDoubleClick(const event::DoubleClick& e) override {
-        ParamQuantity* pq = getParamQuantity();
-        if (!pq) return;
-        pq->reset();
-        e.consume(this);
-    }
-};
-
-// WhiteKnob now using implementation from widgets/Knobs.hpp
-
-struct OldWhiteKnob_UNUSED : ParamWidget {
-    bool isDragging = false;
-
-    OldWhiteKnob_UNUSED() {
-        box.size = Vec(30, 30);
-    }
-
-    float getDisplayAngle() {
-        ParamQuantity* pq = getParamQuantity();
-        if (!pq) return 0.0f;
-        float normalizedValue = pq->getScaledValue();
-        return rescale(normalizedValue, 0.0f, 1.0f, -0.75f * M_PI, 0.75f * M_PI);
-    }
-
-    void draw(const DrawArgs& args) override {
-        float radius = box.size.x / 2.0f;
-        float angle = getDisplayAngle();
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, radius, radius, radius - 1);
-        nvgFillColor(args.vg, nvgRGB(30, 30, 30));
-        nvgFill(args.vg);
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, radius, radius, radius - 1);
-        nvgStrokeWidth(args.vg, 1.0f);
-        nvgStrokeColor(args.vg, nvgRGB(100, 100, 100));
-        nvgStroke(args.vg);
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, radius, radius, radius - 4);
-        nvgFillColor(args.vg, nvgRGB(255, 255, 255));
-        nvgFill(args.vg);
-
-        float indicatorLength = radius - 8;
-        float lineX = radius + indicatorLength * std::sin(angle);
-        float lineY = radius - indicatorLength * std::cos(angle);
-
-        nvgBeginPath(args.vg);
-        nvgMoveTo(args.vg, radius, radius);
-        nvgLineTo(args.vg, lineX, lineY);
-        nvgStrokeWidth(args.vg, 2.0f);
-        nvgStrokeColor(args.vg, nvgRGB(255, 133, 133));
-        nvgStroke(args.vg);
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, lineX, lineY, 2.0f);
-        nvgFillColor(args.vg, nvgRGB(255, 133, 133));
-        nvgFill(args.vg);
-    }
-
-    void onButton(const event::Button& e) override {
-        if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT) {
-            isDragging = true;
-            e.consume(this);
-        }
-        else if (e.action == GLFW_RELEASE && e.button == GLFW_MOUSE_BUTTON_LEFT) {
-            isDragging = false;
-        }
-        ParamWidget::onButton(e);
-    }
-
-    void onDragMove(const event::DragMove& e) override {
-        ParamQuantity* pq = getParamQuantity();
-        if (!isDragging || !pq) return;
-
-        float sensitivity = 0.002f;
-        float deltaY = -e.mouseDelta.y;
-        float range = pq->getMaxValue() - pq->getMinValue();
-        float currentValue = pq->getValue();
-        float newValue = clamp(currentValue + deltaY * sensitivity * range, pq->getMinValue(), pq->getMaxValue());
-        pq->setValue(newValue);
-    }
-
-    void onDoubleClick(const event::DoubleClick& e) override {
-        ParamQuantity* pq = getParamQuantity();
-        if (!pq) return;
-        pq->reset();
-        e.consume(this);
-    }
-};
-
-// SmallGrayKnob now using implementation from widgets/Knobs.hpp
-
-struct OldSmallGrayKnob_UNUSED : ParamWidget {
-    bool isDragging = false;
-
-    OldSmallGrayKnob_UNUSED() {
-        box.size = Vec(21, 21);
-    }
-
-    float getDisplayAngle() {
-        ParamQuantity* pq = getParamQuantity();
-        if (!pq) return 0.0f;
-        float normalizedValue = pq->getScaledValue();
-        return rescale(normalizedValue, 0.0f, 1.0f, -0.75f * M_PI, 0.75f * M_PI);
-    }
-
-    void draw(const DrawArgs& args) override {
-        float radius = box.size.x / 2.0f;
-        float angle = getDisplayAngle();
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, radius, radius, radius - 1);
-        nvgFillColor(args.vg, nvgRGB(30, 30, 30));
-        nvgFill(args.vg);
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, radius, radius, radius - 1);
-        nvgStrokeWidth(args.vg, 1.0f);
-        nvgStrokeColor(args.vg, nvgRGB(100, 100, 100));
-        nvgStroke(args.vg);
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, radius, radius, radius - 3);
-        nvgFillColor(args.vg, nvgRGB(180, 180, 180));
-        nvgFill(args.vg);
-
-        float indicatorLength = radius - 6;
-        float lineX = radius + indicatorLength * std::sin(angle);
-        float lineY = radius - indicatorLength * std::cos(angle);
-
-        nvgBeginPath(args.vg);
-        nvgMoveTo(args.vg, radius, radius);
-        nvgLineTo(args.vg, lineX, lineY);
-        nvgStrokeWidth(args.vg, 1.5f);
-        nvgStrokeColor(args.vg, nvgRGB(255, 255, 255));
-        nvgStroke(args.vg);
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, lineX, lineY, 1.5f);
-        nvgFillColor(args.vg, nvgRGB(255, 255, 255));
-        nvgFill(args.vg);
-    }
-
-    void onButton(const event::Button& e) override {
-        if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT) {
-            isDragging = true;
-            e.consume(this);
-        }
-        else if (e.action == GLFW_RELEASE && e.button == GLFW_MOUSE_BUTTON_LEFT) {
-            isDragging = false;
-        }
-        ParamWidget::onButton(e);
-    }
-
-    void onDragMove(const event::DragMove& e) override {
-        ParamQuantity* pq = getParamQuantity();
-        if (!isDragging || !pq) return;
-
-        float sensitivity = 0.002f;
-        float deltaY = -e.mouseDelta.y;
-        float range = pq->getMaxValue() - pq->getMinValue();
-        float currentValue = pq->getValue();
-        float newValue = clamp(currentValue + deltaY * sensitivity * range, pq->getMinValue(), pq->getMaxValue());
-        pq->setValue(newValue);
-    }
-
-    void onDoubleClick(const event::DoubleClick& e) override {
-        ParamQuantity* pq = getParamQuantity();
-        if (!pq) return;
-        pq->reset();
-        e.consume(this);
-    }
-};
-
-// MediumGrayKnob now using implementation from widgets/Knobs.hpp
-
-struct OldMediumGrayKnob_UNUSED : ParamWidget {
-    bool isDragging = false;
-
-    OldMediumGrayKnob_UNUSED() {
-        box.size = Vec(26, 26);
-    }
-
-    float getDisplayAngle() {
-        ParamQuantity* pq = getParamQuantity();
-        if (!pq) return 0.0f;
-        float normalizedValue = pq->getScaledValue();
-        return rescale(normalizedValue, 0.0f, 1.0f, -0.75f * M_PI, 0.75f * M_PI);
-    }
-
-    void draw(const DrawArgs& args) override {
-        float radius = box.size.x / 2.0f;
-        float angle = getDisplayAngle();
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, radius, radius, radius - 1);
-        nvgFillColor(args.vg, nvgRGB(30, 30, 30));
-        nvgFill(args.vg);
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, radius, radius, radius - 1);
-        nvgStrokeWidth(args.vg, 1.0f);
-        nvgStrokeColor(args.vg, nvgRGB(100, 100, 100));
-        nvgStroke(args.vg);
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, radius, radius, radius - 4);
-        nvgFillColor(args.vg, nvgRGB(130, 130, 130));
-        nvgFill(args.vg);
-
-        float indicatorLength = radius - 8;
-        float lineX = radius + indicatorLength * std::sin(angle);
-        float lineY = radius - indicatorLength * std::cos(angle);
-
-        nvgBeginPath(args.vg);
-        nvgMoveTo(args.vg, radius, radius);
-        nvgLineTo(args.vg, lineX, lineY);
-        nvgStrokeWidth(args.vg, 2.0f);
-        nvgStrokeColor(args.vg, nvgRGB(255, 255, 255));
-        nvgStroke(args.vg);
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, lineX, lineY, 2.0f);
-        nvgFillColor(args.vg, nvgRGB(255, 255, 255));
-        nvgFill(args.vg);
-    }
-
-    void onButton(const event::Button& e) override {
-        if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT) {
-            isDragging = true;
-            e.consume(this);
-        }
-        else if (e.action == GLFW_RELEASE && e.button == GLFW_MOUSE_BUTTON_LEFT) {
-            isDragging = false;
-        }
-        ParamWidget::onButton(e);
-    }
-
-    void onDragMove(const event::DragMove& e) override {
-        ParamQuantity* pq = getParamQuantity();
-        if (!isDragging || !pq) return;
-
-        float sensitivity = 0.008f;
-        float deltaY = -e.mouseDelta.y;
-        float range = pq->getMaxValue() - pq->getMinValue();
-        float currentValue = pq->getValue();
-        float newValue = clamp(currentValue + deltaY * sensitivity * range, pq->getMinValue(), pq->getMaxValue());
-        pq->setValue(newValue);
-    }
-
-    void onDoubleClick(const event::DoubleClick& e) override {
-        ParamQuantity* pq = getParamQuantity();
-        if (!pq) return;
-        pq->reset();
-        e.consume(this);
-    }
-};
-
-// NOTE: WhiteBackgroundBox, SectionBox, VerticalLine, HorizontalLine removed
-// These were unused and would cause UI offset issues in MetaModule
-
+namespace {
 struct DensityParamQuantity : ParamQuantity {
     std::string getDisplayValueString() override {
         float value = getValue();
-        int steps, primaryKnobs;
-
-        if (value < 0.2f) {
-            steps = 8 + (int)(value * 20);
-            primaryKnobs = 2;
-        } else if (value < 0.4f) {
-            steps = 12 + (int)((value - 0.2f) * 40);
-            primaryKnobs = 3;
-        } else if (value < 0.6f) {
-            steps = 20 + (int)((value - 0.4f) * 40);
-            primaryKnobs = 4;
-        } else {
-            steps = 28 + (int)((value - 0.6f) * 50.1f);
-            primaryKnobs = 5;
-        }
-        steps = clamp(steps, 8, 48);
-
-        return string::f("%d knobs, %d steps", primaryKnobs, steps);
+        int primaryKnobs = (value < 0.2f) ? 2 : (value < 0.4f) ? 3 : (value < 0.6f) ? 4 : 5;
+        return string::f("%d knobs", primaryKnobs);
     }
 
     std::string getLabel() override {
@@ -464,22 +43,8 @@ struct DensityParamQuantity : ParamQuantity {
 struct Ch2DensityParamQuantity : ParamQuantity {
     std::string getDisplayValueString() override {
         float value = getValue();
-        int steps, primaryKnobs;
-        if (value < 0.2f) {
-            steps = 8 + (int)(value * 20);
-            primaryKnobs = 2;
-        } else if (value < 0.4f) {
-            steps = 12 + (int)((value - 0.2f) * 40);
-            primaryKnobs = 3;
-        } else if (value < 0.6f) {
-            steps = 20 + (int)((value - 0.4f) * 40);
-            primaryKnobs = 4;
-        } else {
-            steps = 28 + (int)((value - 0.6f) * 50.1f);
-            primaryKnobs = 5;
-        }
-        steps = clamp(steps, 8, 48);
-        return string::f("%d knobs, %d steps", primaryKnobs, steps);
+        int primaryKnobs = (value < 0.2f) ? 2 : (value < 0.4f) ? 3 : (value < 0.6f) ? 4 : 5;
+        return string::f("%d knobs", primaryKnobs);
     }
 
     std::string getLabel() override {
@@ -490,22 +55,8 @@ struct Ch2DensityParamQuantity : ParamQuantity {
 struct Ch3DensityParamQuantity : ParamQuantity {
     std::string getDisplayValueString() override {
         float value = getValue();
-        int steps, primaryKnobs;
-        if (value < 0.2f) {
-            steps = 8 + (int)(value * 20);
-            primaryKnobs = 2;
-        } else if (value < 0.4f) {
-            steps = 12 + (int)((value - 0.2f) * 40);
-            primaryKnobs = 3;
-        } else if (value < 0.6f) {
-            steps = 20 + (int)((value - 0.4f) * 40);
-            primaryKnobs = 4;
-        } else {
-            steps = 28 + (int)((value - 0.6f) * 50.1f);
-            primaryKnobs = 5;
-        }
-        steps = clamp(steps, 8, 48);
-        return string::f("%d knobs, %d steps", primaryKnobs, steps);
+        int primaryKnobs = (value < 0.2f) ? 2 : (value < 0.4f) ? 3 : (value < 0.6f) ? 4 : 5;
+        return string::f("%d knobs", primaryKnobs);
     }
 
     std::string getLabel() override {
@@ -526,12 +77,9 @@ struct DivMultParamQuantity : ParamQuantity {
     }
 };
 
-// MetaModule fix: Changed to use fixed array instead of std::vector to avoid heap allocation
-void generateMADDYPlusEuclideanRhythm(bool pattern[], int length, int fill, int shift) {
-    // Clear pattern array
-    for (int i = 0; i < 64; ++i) pattern[i] = false;
-
-    if (fill == 0 || length == 0) return;
+FixedVec<bool, 32> generateMADDYPlusEuclideanRhythm(int length, int fill, int shift) {
+    FixedVec<bool, 32> pattern(length, false);
+    if (fill == 0 || length == 0) return pattern;
     if (fill > length) fill = length;
 
     for (int i = 0; i < fill; ++i) {
@@ -539,21 +87,13 @@ void generateMADDYPlusEuclideanRhythm(bool pattern[], int length, int fill, int 
         pattern[index] = true;
     }
 
-    // Manual rotation instead of std::rotate to avoid STL allocations
-    shift = clamp(shift, 0, length - 1);
-    if (shift > 0) {
-        bool temp[64];
-        for (int i = 0; i < length; ++i) {
-            temp[i] = pattern[i];
-        }
-        for (int i = 0; i < length; ++i) {
-            int newIndex = (i + shift) % length;
-            pattern[newIndex] = temp[i];
-        }
-    }
+    std::rotate(pattern.begin(), pattern.begin() + shift % length, pattern.end());
+    return pattern;
 }
+} // namespace
 
 struct MADDYPlus : Module {
+
     enum ParamId {
         FREQ_PARAM,
         SWING_PARAM,
@@ -619,9 +159,14 @@ struct MADDYPlus : Module {
     };
 
     float phase = 0.0f;
-    float swingPhase = 0.0f;
+    float secondPhase = 0.0f;  // SwingLFO style second phase
     dsp::PulseGenerator clockPulse;
-    bool isSwingBeat = false;
+    float resetPulseTimer = 0.0f;
+    float lastFreqExp = -1000.0f;
+    float cachedFreq = 1.0f;
+    float prevSwingPulse = 0.0f;  // For detecting rising edge
+
+    // CV display modulation values
 
     struct TrackState {
         int divMultValue = 0;
@@ -639,16 +184,11 @@ struct MADDYPlus : Module {
         int length = 16;
         int fill = 4;
         int shift = 0;
-        bool pattern[64];  // MetaModule fix: Fixed array instead of std::vector
-        int patternLength = 0;  // Track actual used length
+        FixedVec<bool, 32> pattern;
+        int patternLength = -1, patternFill = -1, patternShift = -1;
         bool gateState = false;
         dsp::PulseGenerator trigPulse;
         dsp::PulseGenerator patternTrigPulse;
-
-        // Cache last pattern parameters to avoid regenerating every sample
-        int lastLength = -1;
-        int lastFill = -1;
-        int lastShift = -1;
 
         enum Phase {
             IDLE,
@@ -666,16 +206,17 @@ struct MADDYPlus : Module {
         float currentDecayTime = 1.0f;
         float lastUsedDecayParam = 0.3f;
         bool justTriggered = false;
+        bool startAtFirstStep = false;
 
-        void reset() {
+        void reset(bool resetShift = true) {
             dividedProgressSeconds = 0.0f;
             dividerCount = 0;
             shouldStep = false;
             prevMultipliedGate = false;
             currentStep = 0;
-            shift = 0;
-            for (int i = 0; i < 64; ++i) pattern[i] = false;  // MetaModule fix: Clear fixed array
-            patternLength = 0;
+            startAtFirstStep = true;
+            if (resetShift) shift = 0;
+            pattern.clear();
             gateState = false;
             envelopePhase = IDLE;
             envelopeOutput = 0.0f;
@@ -718,20 +259,6 @@ struct MADDYPlus : Module {
             }
         }
 
-        // Only regenerate pattern if parameters changed
-        void updatePatternIfNeeded(int newLength, int newFill, int newShift) {
-            if (newLength != lastLength || newFill != lastFill || newShift != lastShift) {
-                length = newLength;
-                fill = newFill;
-                shift = newShift;
-                generateMADDYPlusEuclideanRhythm(pattern, length, fill, shift);  // MetaModule fix: Pass array
-                patternLength = length;
-                lastLength = newLength;
-                lastFill = newFill;
-                lastShift = newShift;
-            }
-        }
-
         bool processClockDivMult(bool globalClock, float globalClockSeconds, float sampleTime) {
             dividedClockSeconds = globalClockSeconds * (float)division;
             multipliedClockSeconds = dividedClockSeconds / (float)multiplication;
@@ -769,8 +296,13 @@ struct MADDYPlus : Module {
         }
 
         void stepTrack() {
-               currentStep = (currentStep + 1) % length;
-               gateState = (currentStep < patternLength) && pattern[currentStep];  // MetaModule fix: Use patternLength
+               if (startAtFirstStep) {
+                   currentStep = 0;
+                   startAtFirstStep = false;
+               } else {
+                   currentStep = (currentStep + 1) % length;
+               }
+               gateState = !pattern.empty() && pattern[currentStep];
                if (gateState) {
                   trigPulse.trigger(0.001f);
                   envelopePhase = ATTACK;
@@ -827,8 +359,7 @@ struct MADDYPlus : Module {
 
     struct ChainedSequence {
         int currentTrackIndex = 0;
-        int trackIndices[4];  // MetaModule fix: Fixed array instead of std::vector (max 4 tracks)
-        int trackCount = 0;   // MetaModule fix: Track actual used count
+        FixedVec<int, 4> trackIndices;
         int globalClockCount = 0;
         int trackStartClock[3] = {0, 0, 0};
         dsp::PulseGenerator chainTrigPulse;
@@ -851,13 +382,13 @@ struct MADDYPlus : Module {
 
         float processStep(TrackState tracks[], float sampleTime, bool globalClockTriggered, float decayParam, bool& chainTrigger) {
         chainTrigger = false;
-        if (trackCount == 0) return 0.0f;  // MetaModule fix: Use trackCount
+        if (trackIndices.empty()) return 0.0f;
 
         if (globalClockTriggered) {
             globalClockCount++;
         }
 
-        if (currentTrackIndex >= trackCount) {  // MetaModule fix: Use trackCount
+        if (currentTrackIndex >= (int)trackIndices.size()) {
             currentTrackIndex = 0;
         }
 
@@ -872,7 +403,7 @@ struct MADDYPlus : Module {
 
         if (elapsedClock >= trackCycleClock) {
             currentTrackIndex++;
-            if (currentTrackIndex >= trackCount) {  // MetaModule fix: Use trackCount
+            if (currentTrackIndex >= (int)trackIndices.size()) {
                 currentTrackIndex = 0;
             }
             activeTrackIdx = trackIndices[currentTrackIndex];
@@ -899,12 +430,11 @@ struct MADDYPlus : Module {
     bool internalClockTriggered = false;
     bool patternClockTriggered = false;
     float sampleRate = 44100.0f;
-    float resetPulseTimer = 0.0f;
 
     dsp::SchmittTrigger modeTrigger;
     dsp::PulseGenerator gateOutPulse;
 
-    int currentStep = 0, sequenceLength = 16, stepToKnobMapping[64];
+    int currentStep = 0, sequenceLength = 16, stepToKnobMapping[64] = {0};
     float previousVoltage = -999.0f;
     int modeValue = 1;
     int clockSourceValue = 0;
@@ -918,27 +448,11 @@ struct MADDYPlus : Module {
     int ch3StepDelayValue = 1;
 
 
-    int ch2CurrentStep = 0, ch2SequenceLength = 16, ch2StepToKnobMapping[64];
-    int ch3CurrentStep = 0, ch3SequenceLength = 16, ch3StepToKnobMapping[64];
+    int ch2CurrentStep = 0, ch2SequenceLength = 16, ch2StepToKnobMapping[64] = {};
+    int ch3CurrentStep = 0, ch3SequenceLength = 16, ch3StepToKnobMapping[64] = {};
     float ch2PreviousVoltage = -999.0f;
     float ch3PreviousVoltage = -999.0f;
     dsp::PulseGenerator ch2GateOutPulse, ch3GateOutPulse;
-
-    // Parameter change detection for CH1
-    float lastDensity = -1.0f;
-    float lastChaos = -1.0f;
-    int lastMode = -1;
-    bool mappingNeedsUpdate = true;
-
-    // Parameter change detection for CH2
-    float lastCh2Density = -1.0f;
-    int lastCh2Mode = -1;
-    bool ch2MappingNeedsUpdate = true;
-
-    // Parameter change detection for CH3
-    float lastCh3Density = -1.0f;
-    int lastCh3Mode = -1;
-    bool ch3MappingNeedsUpdate = true;
 
 
     static const int CH2_MAX_DELAY = 8;
@@ -948,18 +462,23 @@ struct MADDYPlus : Module {
     int ch2HistoryIndex = 0, ch3HistoryIndex = 0;
 
 
-    // MetaModule fix: Use fixed stack arrays instead of heap allocation
-    // Reduced buffer size for MetaModule performance (100ms max delay at 48kHz instead of 1000ms)
-    static const int CH2_CVD_BUFFER_SIZE = 4800;
-    static const int CH3_CVD_BUFFER_SIZE = 4800;
-    float ch2CvdBuffer[4800];  // MetaModule fix: Fixed array on stack
-    float ch3CvdBuffer[4800];  // MetaModule fix: Fixed array on stack
+    static const int CH2_CVD_BUFFER_SIZE = 96001;  // 最長延遲 1 秒，MetaModule 最高 96 kHz
+    static const int CH3_CVD_BUFFER_SIZE = 96001;
+    float* ch2CvdBuffer = nullptr;
+    float* ch3CvdBuffer = nullptr;
     int ch2CvdWriteIndex = 0, ch3CvdWriteIndex = 0;
     float ch2PreviousCVDOutput = -999.0f;
     float ch3PreviousCVDOutput = -999.0f;
 
+    // Custom pattern support (default minimalist pattern: 0,1,2,0,1,2,3,4,3,4,0,1,2,0,1,2,3,4,3,4,1,3,2,4,0,2,1,3,0,4,2,1)
+    FixedVec<int, 64> customPattern = {0,1,2,0,1,2,3,4,3,4,0,1,2,0,1,2,3,4,3,4,1,3,2,4,0,2,1,3,0,4,2,1};
+
     MADDYPlus() {
-        // MetaModule fix: Initialize fixed arrays to zero
+        // Allocate buffers on heap to avoid stack overflow
+        ch2CvdBuffer = new float[CH2_CVD_BUFFER_SIZE];
+        ch3CvdBuffer = new float[CH3_CVD_BUFFER_SIZE];
+        
+        // Initialize buffers to zero
         for (int i = 0; i < CH2_CVD_BUFFER_SIZE; i++) ch2CvdBuffer[i] = 0.0f;
         for (int i = 0; i < CH3_CVD_BUFFER_SIZE; i++) ch3CvdBuffer[i] = 0.0f;
         
@@ -967,7 +486,7 @@ struct MADDYPlus : Module {
 
         configParam(FREQ_PARAM, -3.0f, 7.0f, 2.8073549270629883f, "Frequency", " Hz", 2.0f, 1.0f);
         configParam(SWING_PARAM, 0.0f, 1.0f, 0.0f, "Swing", "°", 0.0f, -90.0f, 180.0f);
-        configParam(LENGTH_PARAM, 1.0f, 32.0f, 32.0f, "Length");
+        configParam(LENGTH_PARAM, 1.0f, 48.0f, 32.0f, "Length");
         getParamQuantity(LENGTH_PARAM)->snapEnabled = true;
         configParam(DECAY_PARAM, 0.0f, 1.0f, 0.30000001192092896f, "Decay");
 
@@ -980,8 +499,6 @@ struct MADDYPlus : Module {
         configParam(MODE_PARAM, 0.0f, 5.0f, 1.0f, "Mode");
         getParamQuantity(MODE_PARAM)->snapEnabled = true;
         configParam(DENSITY_PARAM, 0.0f, 1.0f, 0.5f, "Density");
-        // DISABLED FOR METAMODULE: Custom ParamQuantity may cause initialization issues
-        /*
         delete paramQuantities[DENSITY_PARAM];
         DensityParamQuantity* densityQuantity = new DensityParamQuantity;
         densityQuantity->module = this;
@@ -991,7 +508,6 @@ struct MADDYPlus : Module {
         densityQuantity->defaultValue = 0.5f;
         densityQuantity->name = "Density";
         paramQuantities[DENSITY_PARAM] = densityQuantity;
-        */
         configParam(CHAOS_PARAM, 0.0f, 1.0f, 0.0f, "Chaos", "%", 0.f, 100.f);
         configParam(CLOCK_SOURCE_PARAM, 0.0f, 6.0f, 1.0f, "Clock Source");
         getParamQuantity(CLOCK_SOURCE_PARAM)->snapEnabled = true;
@@ -1000,8 +516,6 @@ struct MADDYPlus : Module {
         configParam(TRACK1_FILL_PARAM, 0.0f, 100.0f, 100.0f, "T1 Fill", "%");
         configParam(TRACK1_DIVMULT_PARAM, -3.0f, 3.0f, 0.0f, "T1 Div/Mult");
         getParamQuantity(TRACK1_DIVMULT_PARAM)->snapEnabled = true;
-        // MetaModule fix: Disabled custom ParamQuantity to avoid heap allocation
-        /*
         delete paramQuantities[TRACK1_DIVMULT_PARAM];
         paramQuantities[TRACK1_DIVMULT_PARAM] = new DivMultParamQuantity;
         paramQuantities[TRACK1_DIVMULT_PARAM]->module = this;
@@ -1011,14 +525,11 @@ struct MADDYPlus : Module {
         paramQuantities[TRACK1_DIVMULT_PARAM]->defaultValue = 0.0f;
         paramQuantities[TRACK1_DIVMULT_PARAM]->name = "T1 Div/Mult";
         paramQuantities[TRACK1_DIVMULT_PARAM]->snapEnabled = true;
-        */
 
         // Track 2
         configParam(TRACK2_FILL_PARAM, 0.0f, 100.0f, 100.0f, "T2 Fill", "%");
         configParam(TRACK2_DIVMULT_PARAM, -3.0f, 3.0f, 0.0f, "T2 Div/Mult");
         getParamQuantity(TRACK2_DIVMULT_PARAM)->snapEnabled = true;
-        // MetaModule fix: Disabled custom ParamQuantity to avoid heap allocation
-        /*
         delete paramQuantities[TRACK2_DIVMULT_PARAM];
         paramQuantities[TRACK2_DIVMULT_PARAM] = new DivMultParamQuantity;
         paramQuantities[TRACK2_DIVMULT_PARAM]->module = this;
@@ -1028,14 +539,11 @@ struct MADDYPlus : Module {
         paramQuantities[TRACK2_DIVMULT_PARAM]->defaultValue = 0.0f;
         paramQuantities[TRACK2_DIVMULT_PARAM]->name = "T2 Div/Mult";
         paramQuantities[TRACK2_DIVMULT_PARAM]->snapEnabled = true;
-        */
 
         // Track 3
         configParam(TRACK3_FILL_PARAM, 0.0f, 100.0f, 100.0f, "T3 Fill", "%");
         configParam(TRACK3_DIVMULT_PARAM, -3.0f, 3.0f, 0.0f, "T3 Div/Mult");
         getParamQuantity(TRACK3_DIVMULT_PARAM)->snapEnabled = true;
-        // MetaModule fix: Disabled custom ParamQuantity to avoid heap allocation
-        /*
         delete paramQuantities[TRACK3_DIVMULT_PARAM];
         paramQuantities[TRACK3_DIVMULT_PARAM] = new DivMultParamQuantity;
         paramQuantities[TRACK3_DIVMULT_PARAM]->module = this;
@@ -1045,7 +553,6 @@ struct MADDYPlus : Module {
         paramQuantities[TRACK3_DIVMULT_PARAM]->defaultValue = 0.0f;
         paramQuantities[TRACK3_DIVMULT_PARAM]->name = "T3 Div/Mult";
         paramQuantities[TRACK3_DIVMULT_PARAM]->snapEnabled = true;
-        */
 
         for (int i = 0; i < 3; ++i) {
             configOutput(TRACK1_OUTPUT + i, string::f("T%d Trigger", i+1));
@@ -1071,8 +578,6 @@ struct MADDYPlus : Module {
         configParam(CH2_MODE_PARAM, 0.0f, 5.0f, 1.0f, "Ch2 Mode");
         getParamQuantity(CH2_MODE_PARAM)->snapEnabled = true;
         configParam(CH2_DENSITY_PARAM, 0.0f, 1.0f, 0.5f, "Ch2 Density");
-        // MetaModule fix: Disabled custom ParamQuantity to avoid heap allocation
-        /*
         delete paramQuantities[CH2_DENSITY_PARAM];
         Ch2DensityParamQuantity* ch2DensityQuantity = new Ch2DensityParamQuantity;
         ch2DensityQuantity->module = this;
@@ -1082,7 +587,6 @@ struct MADDYPlus : Module {
         ch2DensityQuantity->defaultValue = 0.5f;
         ch2DensityQuantity->name = "Ch2 Density";
         paramQuantities[CH2_DENSITY_PARAM] = ch2DensityQuantity;
-        */
         configParam(CH2_CVD_ATTEN_PARAM, 0.0f, 1.0f, 0.0f, "Ch2 CVD Time/Attenuation");
         configParam(CH2_STEP_DELAY_PARAM, 0.0f, 5.0f, 0.0f, "Ch2 Step Delay");
         getParamQuantity(CH2_STEP_DELAY_PARAM)->snapEnabled = true;
@@ -1093,8 +597,6 @@ struct MADDYPlus : Module {
         configParam(CH3_MODE_PARAM, 0.0f, 5.0f, 1.0f, "Ch3 Mode");
         getParamQuantity(CH3_MODE_PARAM)->snapEnabled = true;
         configParam(CH3_DENSITY_PARAM, 0.0f, 1.0f, 0.5f, "Ch3 Density");
-        // MetaModule fix: Disabled custom ParamQuantity to avoid heap allocation
-        /*
         delete paramQuantities[CH3_DENSITY_PARAM];
         Ch3DensityParamQuantity* ch3DensityQuantity = new Ch3DensityParamQuantity;
         ch3DensityQuantity->module = this;
@@ -1104,7 +606,6 @@ struct MADDYPlus : Module {
         ch3DensityQuantity->defaultValue = 0.5f;
         ch3DensityQuantity->name = "Ch3 Density";
         paramQuantities[CH3_DENSITY_PARAM] = ch3DensityQuantity;
-        */
         configParam(CH3_CVD_ATTEN_PARAM, 0.0f, 1.0f, 0.0f, "Ch3 CVD Time/Attenuation");
         configParam(CH3_STEP_DELAY_PARAM, 0.0f, 5.0f, 0.0f, "Ch3 Step Delay");
         getParamQuantity(CH3_STEP_DELAY_PARAM)->snapEnabled = true;
@@ -1119,96 +620,116 @@ struct MADDYPlus : Module {
         configOutput(CH3_CV_OUTPUT, "Ch3 CV");
         configOutput(CH3_TRIG_OUTPUT, "Ch3 Trigger");
 
-        // MetaModule fix: Manual array initialization instead of initializer list
-        chain12.trackIndices[0] = 0; chain12.trackIndices[1] = 1; chain12.trackCount = 2;
-        chain23.trackIndices[0] = 1; chain23.trackIndices[1] = 2; chain23.trackCount = 2;
-        chain123.trackIndices[0] = 0; chain123.trackIndices[1] = 1;
-        chain123.trackIndices[2] = 0; chain123.trackIndices[3] = 2; chain123.trackCount = 4;
+        chain12.trackIndices = {0, 1};
+        chain23.trackIndices = {1, 2};
+        chain123.trackIndices = {0, 1, 0, 2};
 
         sampleRate = APP->engine->getSampleRate();
-
-        // MetaModule fix: Removed pattern initialization to avoid heap allocation during construction
-        // Patterns will be generated lazily on first use
-
         generateMapping();
     }
-
-    // MetaModule fix: Removed destructor - no heap allocation to clean up
+    
+    ~MADDYPlus() {
+        // Clean up dynamically allocated buffers
+        if (ch2CvdBuffer) {
+            delete[] ch2CvdBuffer;
+            ch2CvdBuffer = nullptr;
+        }
+        if (ch3CvdBuffer) {
+            delete[] ch3CvdBuffer;
+            ch3CvdBuffer = nullptr;
+        }
+    }
 
     void generateMapping() {
         float density = params[DENSITY_PARAM].getValue();
         float chaos = params[CHAOS_PARAM].getValue();
 
-        if (density < 0.2f) {
-            sequenceLength = 8 + (int)(density * 20);
-        } else if (density < 0.4f) {
-            sequenceLength = 12 + (int)((density - 0.2f) * 40);
-        } else if (density < 0.6f) {
-            sequenceLength = 20 + (int)((density - 0.4f) * 40);
-        } else {
-            sequenceLength = 28 + (int)((density - 0.6f) * 50.1f);
-        }
-        sequenceLength = clamp(sequenceLength, 8, 48);
+        // sequenceLength 由 LENGTH_PARAM 決定（與 Euclidean 同步）
+        sequenceLength = (int)params[LENGTH_PARAM].getValue();
+        sequenceLength = clamp(sequenceLength, 1, 48);
 
-        if (chaos > 0.0f) {
-            float chaosRange = chaos * sequenceLength * 0.5f;
-            float randomOffset = (random::uniform() - 0.5f) * 2.0f * chaosRange;
-            sequenceLength += (int)randomOffset;
-            sequenceLength = clamp(sequenceLength, 4, 64);
-        }
-
+        // density 只決定使用幾個旋鈕
         int primaryKnobs = (density < 0.2f) ? 2 : (density < 0.4f) ? 3 : (density < 0.6f) ? 4 : 5;
 
-        for (int i = 0; i < 64; i++) stepToKnobMapping[i] = 0;
+        // Fill entire array with valid pattern (not just sequenceLength)
+        // This prevents accessing uninitialized values if currentStep exceeds sequenceLength
 
         switch (modeValue) {
-            case 0:
-                for (int i = 0; i < sequenceLength; i++) {
+            case 0: // Sequential
+                for (int i = 0; i < 64; i++) {
                     stepToKnobMapping[i] = i % primaryKnobs;
                 }
                 break;
-            case 1: {
-                int minimalistPattern[32] = {0,1,2,0,1,2,3,4,3,4,0,1,2,0,1,2,3,4,3,4,1,3,2,4,0,2,1,3,0,4,2,1};
-                for (int i = 0; i < sequenceLength; i++) {
-                    stepToKnobMapping[i] = minimalistPattern[i % 32] % primaryKnobs;
+            case 1: { // Custom - use customPattern, loop to fill entire array
+                int patternLen = customPattern.size();
+                if (patternLen == 0) {
+                    // Safety: if pattern is empty, use sequential
+                    for (int i = 0; i < 64; i++) {
+                        stepToKnobMapping[i] = i % primaryKnobs;
+                    }
+                } else {
+                    for (int i = 0; i < 64; i++) {
+                        int val = customPattern[i % patternLen];
+                        // Ensure value is in valid range (0 to primaryKnobs-1)
+                        stepToKnobMapping[i] = clamp(val % primaryKnobs, 0, primaryKnobs - 1);
+                    }
                 }
                 break;
             }
-            case 2: {
+            case 2: { // Jump
                 int jumpPattern[5] = {0, 2, 4, 1, 3};
-                for (int i = 0; i < sequenceLength; i++) {
+                for (int i = 0; i < 64; i++) {
                     stepToKnobMapping[i] = jumpPattern[i % 5] % primaryKnobs;
                 }
                 break;
             }
-            case 3:
-                for (int i = 0; i < sequenceLength; i++) {
+            case 3: // Rev Sequential
+                for (int i = 0; i < 64; i++) {
                     stepToKnobMapping[i] = (primaryKnobs - 1) - (i % primaryKnobs);
                 }
                 break;
-            case 4: {
-                int minimalistPattern[32] = {0,1,2,0,1,2,3,4,3,4,0,1,2,0,1,2,3,4,3,4,1,3,2,4,0,2,1,3,0,4,2,1};
-                for (int i = 0; i < sequenceLength; i++) {
-                    int reverseIndex = 31 - (i % 32);
-                    stepToKnobMapping[i] = minimalistPattern[reverseIndex] % primaryKnobs;
+            case 4: { // Rev Custom - use customPattern reversed, loop to fill entire array
+                int patternLen = customPattern.size();
+                if (patternLen == 0) {
+                    // Safety: if pattern is empty, use reverse sequential
+                    for (int i = 0; i < 64; i++) {
+                        stepToKnobMapping[i] = (primaryKnobs - 1) - (i % primaryKnobs);
+                    }
+                } else {
+                    for (int i = 0; i < 64; i++) {
+                        int reverseIndex = (patternLen - 1) - (i % patternLen);
+                        int val = customPattern[reverseIndex];
+                        // Ensure value is in valid range (0 to primaryKnobs-1)
+                        stepToKnobMapping[i] = clamp(val % primaryKnobs, 0, primaryKnobs - 1);
+                    }
                 }
                 break;
             }
-            case 5: {
+            case 5: { // Rev Jump
                 int jumpPattern[5] = {0, 2, 4, 1, 3};
-                for (int i = 0; i < sequenceLength; i++) {
+                for (int i = 0; i < 64; i++) {
                     int reverseIndex = 4 - (i % 5);
                     stepToKnobMapping[i] = jumpPattern[reverseIndex] % primaryKnobs;
                 }
                 break;
             }
+            default: // Safety: use sequential if mode is invalid
+                for (int i = 0; i < 64; i++) {
+                    stepToKnobMapping[i] = i % primaryKnobs;
+                }
+                break;
         }
 
-        if (chaos > 0.3f) {
-            int chaosSteps = (int)(chaos * sequenceLength * 0.3f);
+        if (chaos > 0.0f) {
+            int chaosSteps = (int)(chaos * sequenceLength * 0.5f);
             for (int i = 0; i < chaosSteps; i++) {
                 int randomStep = random::u32() % sequenceLength;
-                stepToKnobMapping[randomStep] = random::u32() % primaryKnobs;
+                if (chaos > 0.5f && primaryKnobs < 5) {
+                    // Select knobs outside the density range
+                    stepToKnobMapping[randomStep] = primaryKnobs + (random::u32() % (5 - primaryKnobs));
+                } else {
+                    stepToKnobMapping[randomStep] = random::u32() % 5;
+                }
             }
         }
     }
@@ -1217,24 +738,11 @@ struct MADDYPlus : Module {
         float density = params[CH2_DENSITY_PARAM].getValue();
         float chaos = params[CHAOS_PARAM].getValue();
 
-        if (density < 0.2f) {
-            ch2SequenceLength = 8 + (int)(density * 20);
-        } else if (density < 0.4f) {
-            ch2SequenceLength = 12 + (int)((density - 0.2f) * 40);
-        } else if (density < 0.6f) {
-            ch2SequenceLength = 20 + (int)((density - 0.4f) * 40);
-        } else {
-            ch2SequenceLength = 28 + (int)((density - 0.6f) * 50.1f);
-        }
-        ch2SequenceLength = clamp(ch2SequenceLength, 8, 48);
+        // ch2SequenceLength 由 LENGTH_PARAM 決定（與 Euclidean 同步）
+        ch2SequenceLength = (int)params[LENGTH_PARAM].getValue();
+        ch2SequenceLength = clamp(ch2SequenceLength, 1, 48);
 
-        if (chaos > 0.0f) {
-            float chaosRange = chaos * ch2SequenceLength * 0.5f;
-            float randomOffset = (random::uniform() - 0.5f) * 2.0f * chaosRange;
-            ch2SequenceLength += (int)randomOffset;
-            ch2SequenceLength = clamp(ch2SequenceLength, 4, 64);
-        }
-
+        // density 只決定使用幾個旋鈕
         int primaryKnobs = (density < 0.2f) ? 2 : (density < 0.4f) ? 3 : (density < 0.6f) ? 4 : 5;
 
         for (int i = 0; i < 64; i++) ch2StepToKnobMapping[i] = 0;
@@ -1245,10 +753,17 @@ struct MADDYPlus : Module {
                     ch2StepToKnobMapping[i] = i % primaryKnobs;
                 }
                 break;
-            case 1: {
-                int minimalistPattern[32] = {0,1,2,0,1,2,3,4,3,4,0,1,2,0,1,2,3,4,3,4,1,3,2,4,0,2,1,3,0,4,2,1};
-                for (int i = 0; i < ch2SequenceLength; i++) {
-                    ch2StepToKnobMapping[i] = minimalistPattern[i % 32] % primaryKnobs;
+            case 1: { // Custom - use shared customPattern
+                int patternLen = customPattern.size();
+                if (patternLen == 0) {
+                    for (int i = 0; i < ch2SequenceLength; i++) {
+                        ch2StepToKnobMapping[i] = i % primaryKnobs;
+                    }
+                } else {
+                    for (int i = 0; i < ch2SequenceLength; i++) {
+                        int val = customPattern[i % patternLen];
+                        ch2StepToKnobMapping[i] = clamp(val % primaryKnobs, 0, primaryKnobs - 1);
+                    }
                 }
                 break;
             }
@@ -1264,11 +779,18 @@ struct MADDYPlus : Module {
                     ch2StepToKnobMapping[i] = (primaryKnobs - 1) - (i % primaryKnobs);
                 }
                 break;
-            case 4: {
-                int minimalistPattern[32] = {0,1,2,0,1,2,3,4,3,4,0,1,2,0,1,2,3,4,3,4,1,3,2,4,0,2,1,3,0,4,2,1};
-                for (int i = 0; i < ch2SequenceLength; i++) {
-                    int reverseIndex = 31 - (i % 32);
-                    ch2StepToKnobMapping[i] = minimalistPattern[reverseIndex] % primaryKnobs;
+            case 4: { // Rev Custom - use shared customPattern reversed
+                int patternLen = customPattern.size();
+                if (patternLen == 0) {
+                    for (int i = 0; i < ch2SequenceLength; i++) {
+                        ch2StepToKnobMapping[i] = (primaryKnobs - 1) - (i % primaryKnobs);
+                    }
+                } else {
+                    for (int i = 0; i < ch2SequenceLength; i++) {
+                        int reverseIndex = (patternLen - 1) - (i % patternLen);
+                        int val = customPattern[reverseIndex];
+                        ch2StepToKnobMapping[i] = clamp(val % primaryKnobs, 0, primaryKnobs - 1);
+                    }
                 }
                 break;
             }
@@ -1282,11 +804,16 @@ struct MADDYPlus : Module {
             }
         }
 
-        if (chaos > 0.3f) {
-            int chaosSteps = (int)(chaos * ch2SequenceLength * 0.3f);
+        if (chaos > 0.0f) {
+            int chaosSteps = (int)(chaos * ch2SequenceLength * 0.5f);
             for (int i = 0; i < chaosSteps; i++) {
                 int randomStep = random::u32() % ch2SequenceLength;
-                ch2StepToKnobMapping[randomStep] = random::u32() % 5;
+                if (chaos > 0.5f && primaryKnobs < 5) {
+                    // Select knobs outside the density range
+                    ch2StepToKnobMapping[randomStep] = primaryKnobs + (random::u32() % (5 - primaryKnobs));
+                } else {
+                    ch2StepToKnobMapping[randomStep] = random::u32() % 5;
+                }
             }
         }
     }
@@ -1295,24 +822,11 @@ struct MADDYPlus : Module {
         float density = params[CH3_DENSITY_PARAM].getValue();
         float chaos = params[CHAOS_PARAM].getValue();
 
-        if (density < 0.2f) {
-            ch3SequenceLength = 8 + (int)(density * 20);
-        } else if (density < 0.4f) {
-            ch3SequenceLength = 12 + (int)((density - 0.2f) * 40);
-        } else if (density < 0.6f) {
-            ch3SequenceLength = 20 + (int)((density - 0.4f) * 40);
-        } else {
-            ch3SequenceLength = 28 + (int)((density - 0.6f) * 50.1f);
-        }
-        ch3SequenceLength = clamp(ch3SequenceLength, 8, 48);
+        // ch3SequenceLength 由 LENGTH_PARAM 決定（與 Euclidean 同步）
+        ch3SequenceLength = (int)params[LENGTH_PARAM].getValue();
+        ch3SequenceLength = clamp(ch3SequenceLength, 1, 48);
 
-        if (chaos > 0.0f) {
-            float chaosRange = chaos * ch3SequenceLength * 0.5f;
-            float randomOffset = (random::uniform() - 0.5f) * 2.0f * chaosRange;
-            ch3SequenceLength += (int)randomOffset;
-            ch3SequenceLength = clamp(ch3SequenceLength, 4, 64);
-        }
-
+        // density 只決定使用幾個旋鈕
         int primaryKnobs = (density < 0.2f) ? 2 : (density < 0.4f) ? 3 : (density < 0.6f) ? 4 : 5;
 
         for (int i = 0; i < 64; i++) ch3StepToKnobMapping[i] = 0;
@@ -1323,10 +837,17 @@ struct MADDYPlus : Module {
                     ch3StepToKnobMapping[i] = i % primaryKnobs;
                 }
                 break;
-            case 1: {
-                int minimalistPattern[32] = {0,1,2,0,1,2,3,4,3,4,0,1,2,0,1,2,3,4,3,4,1,3,2,4,0,2,1,3,0,4,2,1};
-                for (int i = 0; i < ch3SequenceLength; i++) {
-                    ch3StepToKnobMapping[i] = minimalistPattern[i % 32] % primaryKnobs;
+            case 1: { // Custom - use shared customPattern
+                int patternLen = customPattern.size();
+                if (patternLen == 0) {
+                    for (int i = 0; i < ch3SequenceLength; i++) {
+                        ch3StepToKnobMapping[i] = i % primaryKnobs;
+                    }
+                } else {
+                    for (int i = 0; i < ch3SequenceLength; i++) {
+                        int val = customPattern[i % patternLen];
+                        ch3StepToKnobMapping[i] = clamp(val % primaryKnobs, 0, primaryKnobs - 1);
+                    }
                 }
                 break;
             }
@@ -1342,11 +863,18 @@ struct MADDYPlus : Module {
                     ch3StepToKnobMapping[i] = (primaryKnobs - 1) - (i % primaryKnobs);
                 }
                 break;
-            case 4: {
-                int minimalistPattern[32] = {0,1,2,0,1,2,3,4,3,4,0,1,2,0,1,2,3,4,3,4,1,3,2,4,0,2,1,3,0,4,2,1};
-                for (int i = 0; i < ch3SequenceLength; i++) {
-                    int reverseIndex = 31 - (i % 32);
-                    ch3StepToKnobMapping[i] = minimalistPattern[reverseIndex] % primaryKnobs;
+            case 4: { // Rev Custom - use shared customPattern reversed
+                int patternLen = customPattern.size();
+                if (patternLen == 0) {
+                    for (int i = 0; i < ch3SequenceLength; i++) {
+                        ch3StepToKnobMapping[i] = (primaryKnobs - 1) - (i % primaryKnobs);
+                    }
+                } else {
+                    for (int i = 0; i < ch3SequenceLength; i++) {
+                        int reverseIndex = (patternLen - 1) - (i % patternLen);
+                        int val = customPattern[reverseIndex];
+                        ch3StepToKnobMapping[i] = clamp(val % primaryKnobs, 0, primaryKnobs - 1);
+                    }
                 }
                 break;
             }
@@ -1360,22 +888,27 @@ struct MADDYPlus : Module {
             }
         }
 
-        if (chaos > 0.3f) {
-            int chaosSteps = (int)(chaos * ch3SequenceLength * 0.3f);
+        if (chaos > 0.0f) {
+            int chaosSteps = (int)(chaos * ch3SequenceLength * 0.5f);
             for (int i = 0; i < chaosSteps; i++) {
                 int randomStep = random::u32() % ch3SequenceLength;
-                ch3StepToKnobMapping[randomStep] = random::u32() % 5;
+                if (chaos > 0.5f && primaryKnobs < 5) {
+                    // Select knobs outside the density range
+                    ch3StepToKnobMapping[randomStep] = primaryKnobs + (random::u32() % (5 - primaryKnobs));
+                } else {
+                    ch3StepToKnobMapping[randomStep] = random::u32() % 5;
+                }
             }
         }
     }
 
-    void onReset() override {
+    void resetState(bool resetShift) {
         phase = 0.0f;
-        swingPhase = 0.0f;
-        isSwingBeat = false;
+        secondPhase = 0.0f;
+        prevSwingPulse = 0.0f;
         globalClockSeconds = 0.5f;
         for (int i = 0; i < 3; ++i) {
-            tracks[i].reset();
+            tracks[i].reset(resetShift);
         }
         chain12.reset();
         chain23.reset();
@@ -1396,10 +929,14 @@ struct MADDYPlus : Module {
 
         for (int i = 0; i < CH2_MAX_DELAY; i++) ch2CvHistory[i] = 0.0f;
         for (int i = 0; i < CH3_MAX_DELAY; i++) ch3CvHistory[i] = 0.0f;
-
-        // MetaModule fix: Clear fixed buffers
-        for (int i = 0; i < CH2_CVD_BUFFER_SIZE; i++) ch2CvdBuffer[i] = 0.0f;
-        for (int i = 0; i < CH3_CVD_BUFFER_SIZE; i++) ch3CvdBuffer[i] = 0.0f;
+        
+        // Safely clear buffers if they exist
+        if (ch2CvdBuffer) {
+            for (int i = 0; i < CH2_CVD_BUFFER_SIZE; i++) ch2CvdBuffer[i] = 0.0f;
+        }
+        if (ch3CvdBuffer) {
+            for (int i = 0; i < CH3_CVD_BUFFER_SIZE; i++) ch3CvdBuffer[i] = 0.0f;
+        }
 
         ch2HistoryIndex = 0;
         ch3HistoryIndex = 0;
@@ -1407,6 +944,10 @@ struct MADDYPlus : Module {
         ch3CvdWriteIndex = 0;
         generateCh2Mapping();
         generateCh3Mapping();
+    }
+
+    void onReset() override {
+        resetState(true);
     }
 
 json_t* dataToJson() override {
@@ -1428,10 +969,18 @@ json_t* dataToJson() override {
     }
     json_object_set_new(rootJ, "shifts", shiftsJ);
 
+        // Save custom pattern
+        json_t* customPatternJ = json_array();
+        for (int step : customPattern) {
+            json_array_append_new(customPatternJ, json_integer(step));
+        }
+        json_object_set_new(rootJ, "customPattern", customPatternJ);
+
         return rootJ;
     }
 
     void dataFromJson(json_t* rootJ) override {
+
      json_t* modeJ = json_object_get(rootJ, "modeValue");
         if (modeJ) {
             modeValue = json_integer_value(modeJ);
@@ -1463,6 +1012,24 @@ json_t* dataToJson() override {
                     }
             }
             }
+
+        // Load custom pattern
+        json_t* customPatternJ = json_object_get(rootJ, "customPattern");
+        if (customPatternJ) {
+            customPattern.clear();
+            size_t arraySize = json_array_size(customPatternJ);
+            for (size_t i = 0; i < arraySize; i++) {
+                json_t* stepJ = json_array_get(customPatternJ, i);
+                if (stepJ) {
+                    customPattern.push_back(json_integer_value(stepJ));
+                }
+            }
+        }
+
+        // Regenerate mapping after loading custom pattern
+        generateMapping();
+        generateCh2Mapping();
+        generateCh3Mapping();
     }
 
     void process(const ProcessArgs& args) override {
@@ -1476,13 +1043,20 @@ json_t* dataToJson() override {
             clockCVMod = cvVoltage * attenuation;
         }
 
-        float freq = std::pow(2.0f, freqParam + clockCVMod) * 1.0f;
+        float freqExp = freqParam + clockCVMod;
+        if (freqExp != lastFreqExp) {
+            lastFreqExp = freqExp;
+            cachedFreq = std::pow(2.0f, freqExp) * 1.0f;
+        }
+        float freq = cachedFreq;
 
         float swingParam = params[SWING_PARAM].getValue();
         float swing = clamp(swingParam, 0.0f, 1.0f);
 
+
+
         if (params[MANUAL_RESET_PARAM].getValue() > 0.5f) {
-            onReset();
+            resetState(false);
             params[MANUAL_RESET_PARAM].setValue(0.0f);
             resetPulseTimer = 0.1f;
             outputs[RESET_OUTPUT].setVoltage(10.0f);
@@ -1500,21 +1074,30 @@ json_t* dataToJson() override {
 
         float deltaPhase = freq * args.sampleTime;
         phase += deltaPhase;
-        internalClockTriggered = false;
-
-        float phaseThreshold = 1.0f;
-        if (isSwingBeat && swing > 0.0f) {
-            float swingOffset = swing * 0.25f;
-            phaseThreshold = 1.0f + swingOffset;
+        if (phase >= 1.0f) {
+            phase -= 1.0f;
         }
 
-        if (phase >= phaseThreshold) {
-            phase -= phaseThreshold;
+        // SwingLFO style: calculate second phase with swing offset
+        float phaseOffset = (180.0f - swing * 90.0f) * M_PI / 180.0f;
+        secondPhase = phase + (phaseOffset / (2.0f * M_PI));
+        while (secondPhase >= 1.0f)
+            secondPhase -= 1.0f;
+
+        // Generate swing pulse (shape=0 → pulseWidth=0.01, mix=0.5)
+        float pulseWidth = 0.01f;
+        float mainPulse = (phase < pulseWidth) ? 10.0f : 0.0f;
+        float secondPulse = (secondPhase < pulseWidth) ? 10.0f : 0.0f;
+        float mixedPulse = (mainPulse * 0.5f + secondPulse * 0.5f) * 2.0f;  // Mix 50%, double output to 0-10V
+
+        // Detect rising edge as clock trigger
+        internalClockTriggered = false;
+        if (mixedPulse > 0.0f && prevSwingPulse == 0.0f) {
             clockPulse.trigger(0.001f);
             internalClockTriggered = true;
-            globalClockSeconds = phaseThreshold / freq;
-            isSwingBeat = !isSwingBeat;
+            globalClockSeconds = 0.5f / freq;  // Approximate half period
         }
+        prevSwingPulse = mixedPulse;
 
         float clockOutput = clockPulse.process(args.sampleTime) ? 10.0f : 0.0f;
         outputs[CLK_OUTPUT].setVoltage(clockOutput);
@@ -1530,16 +1113,23 @@ json_t* dataToJson() override {
             int divMultParam = (int)std::round(params[TRACK1_DIVMULT_PARAM + i * 2].getValue());
             track.updateDivMult(divMultParam);
 
+            track.length = globalLength;
+
             float fillParam = params[TRACK1_FILL_PARAM + i * 2].getValue();
             float fillPercentage = clamp(fillParam, 0.0f, 100.0f);
-            int newFill = (int)std::round((fillPercentage / 100.0f) * globalLength);
+            track.fill = (int)std::round((fillPercentage / 100.0f) * track.length);
 
-            // Only regenerate pattern if parameters changed (PERFORMANCE FIX)
-            track.updatePatternIfNeeded(globalLength, newFill, track.shift);
+            // 只在參數改變（或重置清空）時重算，結果與每個取樣重算相同
+            if (track.pattern.empty() || track.length != track.patternLength || track.fill != track.patternFill || track.shift != track.patternShift) {
+                track.pattern = generateMADDYPlusEuclideanRhythm(track.length, track.fill, track.shift);
+                track.patternLength = track.length;
+                track.patternFill = track.fill;
+                track.patternShift = track.shift;
+            }
 
             bool trackClockTrigger = track.processClockDivMult(internalClockTriggered, globalClockSeconds, args.sampleTime);
 
-            if (trackClockTrigger && track.patternLength > 0) {  // MetaModule fix: Use patternLength
+            if (trackClockTrigger && !track.pattern.empty()) {
                 track.stepTrack();
             }
 
@@ -1557,22 +1147,14 @@ json_t* dataToJson() override {
         float chain123Output = chain123.processStep(tracks, args.sampleTime, internalClockTriggered, decayParam, chain123Trigger);
         outputs[CHAIN_123_OUTPUT].setVoltage(chain123Output);
 
+        // Process chain clock pulses once and save results for all channels
+        bool chain12ClockTriggered = chain12.clockPulse.process(args.sampleTime) > 0.0f;
+        bool chain23ClockTriggered = chain23.clockPulse.process(args.sampleTime) > 0.0f;
+        bool chain123ClockTriggered = chain123.clockPulse.process(args.sampleTime) > 0.0f;
+
         modeValue = (int)std::round(params[MODE_PARAM].getValue());
 
         clockSourceValue = (int)std::round(params[CLOCK_SOURCE_PARAM].getValue());
-
-        // CH1 parameter change detection (non-chaos parameters)
-        float currentDensity = params[DENSITY_PARAM].getValue();
-        float currentChaos = params[CHAOS_PARAM].getValue();
-        int currentMode = modeValue;
-
-        if (currentDensity != lastDensity || currentMode != lastMode || mappingNeedsUpdate) {
-            generateMapping();
-            lastDensity = currentDensity;
-            lastChaos = currentChaos;
-            lastMode = currentMode;
-            mappingNeedsUpdate = false;
-        }
 
         patternClockTriggered = false;
     switch (clockSourceValue) {
@@ -1589,33 +1171,33 @@ json_t* dataToJson() override {
             patternClockTriggered = tracks[2].justTriggered;
             break;
         case 4:
-            patternClockTriggered = chain12.clockPulse.process(args.sampleTime) > 0.0f;
+            patternClockTriggered = chain12ClockTriggered;
             break;
         case 5:
-            patternClockTriggered = chain23.clockPulse.process(args.sampleTime) > 0.0f;
+            patternClockTriggered = chain23ClockTriggered;
             break;
         case 6:
-            patternClockTriggered = chain123.clockPulse.process(args.sampleTime) > 0.0f;
+            patternClockTriggered = chain123ClockTriggered;
             break;
     }
 
         if (patternClockTriggered) {
+            // First advance step, then regenerate mapping
             currentStep = (currentStep + 1) % sequenceLength;
+            generateMapping();
+            // Ensure currentStep is within bounds after sequenceLength may have changed
+            if (currentStep >= sequenceLength) currentStep = currentStep % sequenceLength;
 
-            // Regenerate mapping on sequence loop (for chaos)
-            if (currentStep == 0 && currentChaos != lastChaos) {
-                generateMapping();
-                lastChaos = currentChaos;
-            }
-
-            int newActiveKnob = stepToKnobMapping[currentStep];
+            int newActiveKnob = clamp(stepToKnobMapping[currentStep], 0, 4);
             float newVoltage = params[K1_PARAM + newActiveKnob].getValue();
 
             if (newVoltage != previousVoltage) gateOutPulse.trigger(0.01f);
             previousVoltage = newVoltage;
         }
 
-        int activeKnob = stepToKnobMapping[currentStep];
+        // Ensure currentStep is always valid
+        int safeStep = clamp(currentStep, 0, 63);
+        int activeKnob = clamp(stepToKnobMapping[safeStep], 0, 4);
         outputs[CV_OUTPUT].setVoltage(params[K1_PARAM + activeKnob].getValue());
         outputs[TRIG_OUTPUT].setVoltage(gateOutPulse.process(args.sampleTime) ? 10.0f : 0.0f);
 
@@ -1623,17 +1205,6 @@ json_t* dataToJson() override {
         ch2ModeValue = (int)std::round(params[CH2_MODE_PARAM].getValue());
         ch2ClockSourceValue = (int)std::round(params[CH2_CLOCK_SOURCE_PARAM].getValue());
         ch2StepDelayValue = (int)std::round(params[CH2_STEP_DELAY_PARAM].getValue());
-
-        // CH2 parameter change detection (non-chaos parameters)
-        float currentCh2Density = params[CH2_DENSITY_PARAM].getValue();
-        int currentCh2Mode = ch2ModeValue;
-
-        if (currentCh2Density != lastCh2Density || currentCh2Mode != lastCh2Mode || ch2MappingNeedsUpdate) {
-            generateCh2Mapping();
-            lastCh2Density = currentCh2Density;
-            lastCh2Mode = currentCh2Mode;
-            ch2MappingNeedsUpdate = false;
-        }
 
         bool ch2PatternClockTriggered = false;
         switch (ch2ClockSourceValue) {
@@ -1650,13 +1221,13 @@ json_t* dataToJson() override {
                 ch2PatternClockTriggered = tracks[2].justTriggered;
                 break;
             case 4:
-                ch2PatternClockTriggered = chain12.clockPulse.process(args.sampleTime) > 0.0f;
+                ch2PatternClockTriggered = chain12ClockTriggered;
                 break;
             case 5:
-                ch2PatternClockTriggered = chain23.clockPulse.process(args.sampleTime) > 0.0f;
+                ch2PatternClockTriggered = chain23ClockTriggered;
                 break;
             case 6:
-                ch2PatternClockTriggered = chain123.clockPulse.process(args.sampleTime) > 0.0f;
+                ch2PatternClockTriggered = chain123ClockTriggered;
                 break;
         }
 
@@ -1668,11 +1239,7 @@ json_t* dataToJson() override {
             ch2CvHistory[ch2HistoryIndex] = ch2Voltage;
 
             ch2CurrentStep = (ch2CurrentStep + 1) % ch2SequenceLength;
-
-            // Regenerate mapping on sequence loop (for chaos)
-            if (ch2CurrentStep == 0 && currentChaos != lastChaos) {
-                generateCh2Mapping();
-            }
+            generateCh2Mapping();
 
             ch2HistoryIndex = (ch2HistoryIndex + 1) % CH2_MAX_DELAY;
         }
@@ -1687,16 +1254,16 @@ json_t* dataToJson() override {
         float ch2KnobValue = params[CH2_CVD_ATTEN_PARAM].getValue();
 
         if (!inputs[CH2_CV_INPUT].isConnected()) {
-            ch2DelayTimeMs = ch2KnobValue * 100.0f;  // Reduced from 1000ms to 100ms max
+            ch2DelayTimeMs = ch2KnobValue * 1000.0f;
         } else {
-            float ch2CvdCV = clamp(inputs[CH2_CV_INPUT].getVoltage(), 0.0f, 10.0f);
-            ch2DelayTimeMs = (ch2CvdCV / 10.0f) * ch2KnobValue * 100.0f;  // Reduced from 1000ms to 100ms max
+            float cv = inputs[CH2_CV_INPUT].getVoltage();
+            float ch2CvdCV = clamp(cv, 0.0f, 10.0f);
+            ch2DelayTimeMs = (ch2CvdCV / 10.0f) * ch2KnobValue * 1000.0f;
         }
 
         if (ch2DelayTimeMs <= 0.001f) {
             outputs[CH2_CV_OUTPUT].setVoltage(ch2ShiftRegisterCV);
-        } else {
-            // MetaModule fix: Buffer is always available (fixed array)
+        } else if (ch2CvdBuffer) {  // Add null check
             ch2CvdBuffer[ch2CvdWriteIndex] = ch2ShiftRegisterCV;
             ch2CvdWriteIndex = (ch2CvdWriteIndex + 1) % CH2_CVD_BUFFER_SIZE;
 
@@ -1707,6 +1274,8 @@ json_t* dataToJson() override {
             float ch2DelayedCV = ch2CvdBuffer[ch2ReadIndex];
 
             outputs[CH2_CV_OUTPUT].setVoltage(ch2DelayedCV);
+        } else {
+            outputs[CH2_CV_OUTPUT].setVoltage(ch2ShiftRegisterCV);
         }
 
         float ch2CurrentDelayedCV = outputs[CH2_CV_OUTPUT].getVoltage();
@@ -1721,17 +1290,6 @@ json_t* dataToJson() override {
         ch3ModeValue = (int)std::round(params[CH3_MODE_PARAM].getValue());
         ch3ClockSourceValue = (int)std::round(params[CH3_CLOCK_SOURCE_PARAM].getValue());
         ch3StepDelayValue = (int)std::round(params[CH3_STEP_DELAY_PARAM].getValue());
-
-        // CH3 parameter change detection (non-chaos parameters)
-        float currentCh3Density = params[CH3_DENSITY_PARAM].getValue();
-        int currentCh3Mode = ch3ModeValue;
-
-        if (currentCh3Density != lastCh3Density || currentCh3Mode != lastCh3Mode || ch3MappingNeedsUpdate) {
-            generateCh3Mapping();
-            lastCh3Density = currentCh3Density;
-            lastCh3Mode = currentCh3Mode;
-            ch3MappingNeedsUpdate = false;
-        }
 
         bool ch3PatternClockTriggered = false;
         switch (ch3ClockSourceValue) {
@@ -1748,13 +1306,13 @@ json_t* dataToJson() override {
                 ch3PatternClockTriggered = tracks[2].justTriggered;
                 break;
             case 4:
-                ch3PatternClockTriggered = chain12.clockPulse.process(args.sampleTime) > 0.0f;
+                ch3PatternClockTriggered = chain12ClockTriggered;
                 break;
             case 5:
-                ch3PatternClockTriggered = chain23.clockPulse.process(args.sampleTime) > 0.0f;
+                ch3PatternClockTriggered = chain23ClockTriggered;
                 break;
             case 6:
-                ch3PatternClockTriggered = chain123.clockPulse.process(args.sampleTime) > 0.0f;
+                ch3PatternClockTriggered = chain123ClockTriggered;
                 break;
         }
 
@@ -1766,11 +1324,7 @@ json_t* dataToJson() override {
             ch3CvHistory[ch3HistoryIndex] = ch3Voltage;
 
             ch3CurrentStep = (ch3CurrentStep + 1) % ch3SequenceLength;
-
-            // Regenerate mapping on sequence loop (for chaos)
-            if (ch3CurrentStep == 0 && currentChaos != lastChaos) {
-                generateCh3Mapping();
-            }
+            generateCh3Mapping();
 
             ch3HistoryIndex = (ch3HistoryIndex + 1) % CH3_MAX_DELAY;
         }
@@ -1785,16 +1339,16 @@ json_t* dataToJson() override {
         float ch3KnobValue = params[CH3_CVD_ATTEN_PARAM].getValue();
 
         if (!inputs[CH3_CV_INPUT].isConnected()) {
-            ch3DelayTimeMs = ch3KnobValue * 100.0f;  // Reduced from 1000ms to 100ms max
+            ch3DelayTimeMs = ch3KnobValue * 1000.0f;
         } else {
-            float ch3CvdCV = clamp(inputs[CH3_CV_INPUT].getVoltage(), 0.0f, 10.0f);
-            ch3DelayTimeMs = (ch3CvdCV / 10.0f) * ch3KnobValue * 100.0f;  // Reduced from 1000ms to 100ms max
+            float cv = inputs[CH3_CV_INPUT].getVoltage();
+            float ch3CvdCV = clamp(cv, 0.0f, 10.0f);
+            ch3DelayTimeMs = (ch3CvdCV / 10.0f) * ch3KnobValue * 1000.0f;
         }
 
         if (ch3DelayTimeMs <= 0.001f) {
             outputs[CH3_CV_OUTPUT].setVoltage(ch3ShiftRegisterCV);
-        } else {
-            // MetaModule fix: Buffer is always available (fixed array)
+        } else if (ch3CvdBuffer) {  // Add null check
             ch3CvdBuffer[ch3CvdWriteIndex] = ch3ShiftRegisterCV;
             ch3CvdWriteIndex = (ch3CvdWriteIndex + 1) % CH3_CVD_BUFFER_SIZE;
 
@@ -1805,6 +1359,8 @@ json_t* dataToJson() override {
             float ch3DelayedCV = ch3CvdBuffer[ch3ReadIndex];
 
             outputs[CH3_CV_OUTPUT].setVoltage(ch3DelayedCV);
+        } else {
+            outputs[CH3_CV_OUTPUT].setVoltage(ch3ShiftRegisterCV);
         }
 
         float ch3CurrentDelayedCV = outputs[CH3_CV_OUTPUT].getVoltage();
@@ -1822,63 +1378,20 @@ json_t* dataToJson() override {
     }
 };
 
-struct MADDYPlusClickableLight : ParamWidget {
-    MADDYPlus* module;
-
-    MADDYPlusClickableLight() {
-        box.size = Vec(10, 10);
-    }
-
-    void draw(const DrawArgs& args) override {
-        if (!module) return;
-
-        float brightness = module->lights[MADDYPlus::MANUAL_RESET_LIGHT].getBrightness();
-
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, box.size.x / 2, box.size.y / 2, box.size.x / 2 - 1);
-
-
-        if (brightness > 0.5f) {
-
-            nvgFillColor(args.vg, nvgRGB(255, 255, 255));
-        } else {
-
-            nvgFillColor(args.vg, nvgRGB(255, 133, 133));
-        }
-        nvgFill(args.vg);
-
-
-        nvgStrokeColor(args.vg, nvgRGB(255, 255, 255));
-        nvgStrokeWidth(args.vg, 1.0f);
-        nvgStroke(args.vg);
-    }
-
-    void onButton(const event::Button& e) override {
-        if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT) {
-            ParamQuantity* pq = getParamQuantity();
-            if (pq) {
-                pq->setValue(1.0f);
-            }
-            e.consume(this);
-        }
-        ParamWidget::onButton(e);
-    }
-};
-
-
+namespace {
 struct Ch1ModeParamQuantity : ParamQuantity {
     std::string getDisplayValueString() override {
         MADDYPlus* module = dynamic_cast<MADDYPlus*>(this->module);
-        if (!module) return "Minimalism";
+        if (!module) return "Custom";
 
         switch (module->modeValue) {
             case 0: return "Sequential";
-            case 1: return "Minimalism";
+            case 1: return "Custom";
             case 2: return "Jump";
             case 3: return "Rev Sequential";
-            case 4: return "Rev Minimalism";
+            case 4: return "Rev Custom";
             case 5: return "Rev Jump";
-            default: return "Minimalism";
+            default: return "Custom";
         }
     }
 
@@ -1890,16 +1403,16 @@ struct Ch1ModeParamQuantity : ParamQuantity {
 struct Ch2ModeParamQuantity : ParamQuantity {
     std::string getDisplayValueString() override {
         MADDYPlus* module = dynamic_cast<MADDYPlus*>(this->module);
-        if (!module) return "Minimalism";
+        if (!module) return "Custom";
 
         switch (module->ch2ModeValue) {
             case 0: return "Sequential";
-            case 1: return "Minimalism";
+            case 1: return "Custom";
             case 2: return "Jump";
             case 3: return "Rev Sequential";
-            case 4: return "Rev Minimalism";
+            case 4: return "Rev Custom";
             case 5: return "Rev Jump";
-            default: return "Minimalism";
+            default: return "Custom";
         }
     }
 
@@ -1911,16 +1424,16 @@ struct Ch2ModeParamQuantity : ParamQuantity {
 struct Ch3ModeParamQuantity : ParamQuantity {
     std::string getDisplayValueString() override {
         MADDYPlus* module = dynamic_cast<MADDYPlus*>(this->module);
-        if (!module) return "Minimalism";
+        if (!module) return "Custom";
 
         switch (module->ch3ModeValue) {
             case 0: return "Sequential";
-            case 1: return "Minimalism";
+            case 1: return "Custom";
             case 2: return "Jump";
             case 3: return "Rev Sequential";
-            case 4: return "Rev Minimalism";
+            case 4: return "Rev Custom";
             case 5: return "Rev Jump";
-            default: return "Minimalism";
+            default: return "Custom";
         }
     }
 
@@ -1988,7 +1501,7 @@ struct Ch3ClockSourceParamQuantity : ParamQuantity {
         return "Ch3 Clock Source";
     }
 };
-
+} // namespace
 
 struct MADDYPlusWidget : ModuleWidget {
     MADDYPlusWidget(MADDYPlus* module) {
@@ -2009,9 +1522,8 @@ struct MADDYPlusWidget : ModuleWidget {
 
         addOutput(createOutputCentered<PJ301MPort>(Vec(60, 52), module, MADDYPlus::RESET_OUTPUT));
 
-        MADDYPlusClickableLight* resetButton = createParam<MADDYPlusClickableLight>(Vec(72, 50), module, MADDYPlus::MANUAL_RESET_PARAM);
-resetButton->module = module;
-        addParam(resetButton);
+        addParam(createParamCentered<TL1105>(Vec(77, 55), module, MADDYPlus::MANUAL_RESET_PARAM));
+        addChild(createLightCentered<SmallLight<WhiteLight>>(Vec(77, 55), module, MADDYPlus::MANUAL_RESET_LIGHT));
 
         addParam(createParamCentered<RoundSmallBlackKnob>(Vec(98, 52), module, MADDYPlus::FREQ_PARAM));
 
@@ -2098,9 +1610,6 @@ resetButton->module = module;
 
         addOutput(createOutputCentered<PJ301MPort>(Vec(ch2OffsetX + 45, 368), module, MADDYPlus::CH3_TRIG_OUTPUT));
 
-        // TEMPORARILY DISABLED FOR METAMODULE DEBUGGING - These custom ParamQuantity objects
-        // may be causing initialization issues. Functionality will be reduced but module should load.
-        /*
         if (module) {
             delete module->paramQuantities[MADDYPlus::MODE_PARAM];
             Ch1ModeParamQuantity* ch1ModeQuantity = new Ch1ModeParamQuantity;
@@ -2168,118 +1677,152 @@ resetButton->module = module;
             ch3ModeQuantity->name = "Ch3 Mode";
             ch3ModeQuantity->snapEnabled = true;
             module->paramQuantities[MADDYPlus::CH3_MODE_PARAM] = ch3ModeQuantity;
-          }
-          */
+        }
     }
 
-    // Attack Time MenuItem
-    struct AttackTimeItem : ui::MenuItem {
-        MADDYPlus* module;
-        float attackTime;
-
-        void onAction(const event::Action& e) override {
-            if (module) {
-                for (int i = 0; i < 3; ++i) {
-                    module->tracks[i].attackTime = attackTime;
-                }
-            }
-        }
-
-        void step() override {
-            if (module) {
-                rightText = (std::abs(module->tracks[0].attackTime - attackTime) < 0.0001f) ? "✔" : "";
-            }
-            MenuItem::step();
-        }
-    };
-
-    // Track Shift MenuItem
-    struct TrackShiftItem : ui::MenuItem {
-        MADDYPlus* module;
-        int trackIndex;
-        int shiftValue;
-
-        void onAction(const event::Action& e) override {
-            if (module && trackIndex >= 0 && trackIndex < 3) {
-                module->tracks[trackIndex].shift = shiftValue;
-            }
-        }
-
-        void step() override {
-            if (module) {
-                rightText = (module->tracks[trackIndex].shift == shiftValue) ? "✔" : "";
-            }
-            MenuItem::step();
-        }
-    };
-
-    void appendContextMenu(Menu* menu) override {
+    void appendContextMenu(ui::Menu* menu) override {
         MADDYPlus* module = getModule<MADDYPlus>();
         if (!module) return;
 
-        // Attack Time section
-        menu->addChild(construct<MenuLabel>());
-        menu->addChild(construct<MenuLabel>(&MenuLabel::text, "Attack Time"));
+        menu->addChild(new MenuSeparator);
+        menu->addChild(createMenuLabel("Custom Pattern (for Custom mode)"));
 
-        menu->addChild(construct<AttackTimeItem>(
-            &MenuItem::text, "0.5 ms",
-            &AttackTimeItem::module, module,
-            &AttackTimeItem::attackTime, 0.0005f
-        ));
-        menu->addChild(construct<AttackTimeItem>(
-            &MenuItem::text, "1.0 ms",
-            &AttackTimeItem::module, module,
-            &AttackTimeItem::attackTime, 0.001f
-        ));
-        menu->addChild(construct<AttackTimeItem>(
-            &MenuItem::text, "2.0 ms",
-            &AttackTimeItem::module, module,
-            &AttackTimeItem::attackTime, 0.002f
-        ));
-        menu->addChild(construct<AttackTimeItem>(
-            &MenuItem::text, "5.0 ms",
-            &AttackTimeItem::module, module,
-            &AttackTimeItem::attackTime, 0.005f
-        ));
-        menu->addChild(construct<AttackTimeItem>(
-            &MenuItem::text, "6.0 ms (default)",
-            &AttackTimeItem::module, module,
-            &AttackTimeItem::attackTime, 0.006f
-        ));
-        menu->addChild(construct<AttackTimeItem>(
-            &MenuItem::text, "10.0 ms",
-            &AttackTimeItem::module, module,
-            &AttackTimeItem::attackTime, 0.010f
-        ));
-        menu->addChild(construct<AttackTimeItem>(
-            &MenuItem::text, "15.0 ms",
-            &AttackTimeItem::module, module,
-            &AttackTimeItem::attackTime, 0.015f
-        ));
-        menu->addChild(construct<AttackTimeItem>(
-            &MenuItem::text, "20.0 ms",
-            &AttackTimeItem::module, module,
-            &AttackTimeItem::attackTime, 0.020f
-        ));
+        // Show current pattern
+        if (!module->customPattern.empty()) {
+            std::string currentPattern = "Current: ";
+            for (int step : module->customPattern) {
+                currentPattern += std::to_string(step + 1);
+            }
+            menu->addChild(createMenuLabel(currentPattern));
+        }
 
-        // Track Shift section
-        menu->addChild(construct<MenuLabel>());
-        menu->addChild(construct<MenuLabel>(&MenuLabel::text, "Track Shift Settings"));
+
+        // Reset Custom button
+        struct ResetCustomItem : ui::MenuItem {
+            MADDYPlus* module;
+
+            ResetCustomItem(MADDYPlus* module) : module(module) {
+                text = "Reset to Default";
+            }
+
+            void onAction(const event::Action& e) override {
+                if (module) {
+                    module->customPattern = {0,1,2,0,1,2,3,4,3,4,0,1,2,0,1,2,3,4,3,4,1,3,2,4,0,2,1,3,0,4,2,1};
+                    module->generateMapping();
+                }
+            }
+        };
+
+        menu->addChild(new ResetCustomItem(module));
+
+        menu->addChild(new MenuSeparator);
+        menu->addChild(createMenuLabel("Attack Time"));
+
+        float currentAttackTime = module->tracks[0].attackTime;
+        std::string currentLabel = string::f("Current: %.3fms", currentAttackTime * 1000.0f);
+        menu->addChild(createMenuLabel(currentLabel));
+
+        struct AttackTimeSlider : ui::Slider {
+            struct AttackTimeQuantity : Quantity {
+                MADDYPlus* module;
+                AttackTimeQuantity(MADDYPlus* module) : module(module) {}
+
+                void setValue(float value) override {
+                    if (module) {
+                        value = clamp(value, 0.0f, 1.0f);
+                        float attackTime = rescale(value, 0.0f, 1.0f, 0.0005f, 0.020f);
+                        for (int i = 0; i < 3; ++i) {
+                            module->tracks[i].attackTime = attackTime;
+                        }
+                    }
+                }
+
+                float getValue() override {
+                    if (module) {
+                        return rescale(module->tracks[0].attackTime, 0.0005f, 0.020f, 0.0f, 1.0f);
+                    }
+                    return 0.3f;
+                }
+
+                float getMinValue() override { return 0.0f; }
+                float getMaxValue() override { return 1.0f; }
+                float getDefaultValue() override { return 0.275f; }
+                std::string getLabel() override { return "Attack Time"; }
+                std::string getUnit() override { return " ms"; }
+                std::string getDisplayValueString() override {
+                    if (module) {
+                        return string::f("%.2f", module->tracks[0].attackTime * 1000.0f);
+                    }
+                    return "6.00";
+                }
+            };
+
+            AttackTimeSlider(MADDYPlus* module) {
+                box.size.x = 200.0f;
+                quantity = new AttackTimeQuantity(module);
+            }
+
+            ~AttackTimeSlider() {
+                delete quantity;
+            }
+        };
+
+        AttackTimeSlider* slider = new AttackTimeSlider(module);
+
+        menu->addChild(slider);
+
+
+        menu->addChild(new MenuSeparator);
+        menu->addChild(createMenuLabel("Shift Settings"));
 
         for (int trackId = 0; trackId < 3; trackId++) {
             std::string trackLabel = string::f("Track %d Shift", trackId + 1);
-            menu->addChild(construct<MenuLabel>(&MenuLabel::text, trackLabel));
+            menu->addChild(createMenuLabel(trackLabel));
 
-            for (int shift = 0; shift <= 4; shift++) {
-                std::string shiftLabel = string::f("  %d step%s", shift, shift == 1 ? "" : "s");
-                menu->addChild(construct<TrackShiftItem>(
-                    &MenuItem::text, shiftLabel,
-                    &TrackShiftItem::module, module,
-                    &TrackShiftItem::trackIndex, trackId,
-                    &TrackShiftItem::shiftValue, shift
-                ));
-            }
+
+            struct TrackShiftMenu : MenuItem {
+                MADDYPlus* module;
+                int trackIndex;
+
+                TrackShiftMenu(MADDYPlus* module, int trackIndex) : module(module), trackIndex(trackIndex) {
+                    text = string::f("Track %d Shift", trackIndex + 1);
+                    rightText = string::f("%d step", module ? module->tracks[trackIndex].shift : 0);
+                }
+
+                Menu* createChildMenu() override {
+                    Menu* menu = new Menu();
+
+                    for (int shift = 0; shift <= 4; shift++) {
+                        struct ShiftMenuItem : MenuItem {
+                            MADDYPlus* module;
+                            int trackIndex;
+                            int shiftValue;
+
+                            ShiftMenuItem(MADDYPlus* module, int trackIndex, int shiftValue)
+                                : module(module), trackIndex(trackIndex), shiftValue(shiftValue) {
+                                text = string::f("%d step", shiftValue);
+                                if (module && module->tracks[trackIndex].shift == shiftValue) {
+                                    rightText = CHECKMARK_STRING;
+                                }
+                            }
+
+                            void onAction(const event::Action& e) override {
+                                if (module && trackIndex >= 0 && trackIndex < 3) {
+                                    module->tracks[trackIndex].shift = shiftValue;
+                                }
+                            }
+                        };
+
+                        menu->addChild(new ShiftMenuItem(module, trackIndex, shift));
+                    }
+
+                    return menu;
+                }
+            };
+
+            menu->addChild(new TrackShiftMenu(module, trackId));
         }
+
     }
 };
 

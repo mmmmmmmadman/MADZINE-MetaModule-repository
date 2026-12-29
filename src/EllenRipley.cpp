@@ -281,12 +281,22 @@ struct GrainProcessor {
                 float env = 0.5f * (1.0f - cos(envPhase * 2.0f * M_PI));
                 
                 int readPos = (int)grains[i].position;
-                readPos = (readPos + GRAIN_BUFFER_SIZE) % GRAIN_BUFFER_SIZE;
+                // Ensure readPos is always valid
+                readPos = ((readPos % GRAIN_BUFFER_SIZE) + GRAIN_BUFFER_SIZE) % GRAIN_BUFFER_SIZE;
                 
                 float sample = grainBuffer[readPos];
                 output += sample * env;
                 
                 grains[i].position += grains[i].direction * grains[i].pitch;
+
+                // Handle position wrapping to prevent accumulated floating point errors
+                while (grains[i].position >= GRAIN_BUFFER_SIZE) {
+                    grains[i].position -= GRAIN_BUFFER_SIZE;
+                }
+                while (grains[i].position < 0) {
+                    grains[i].position += GRAIN_BUFFER_SIZE;
+                }
+
                 grains[i].envelope += 1.0f;
                 activeGrains++;
             }
@@ -364,6 +374,8 @@ struct EllenRipley : rack::engine::Module {
     bool delayChaosMod = false;
     bool grainChaosMod = false;
     bool reverbChaosMod = false;
+    float lastStep = 0.0f;   // 階梯式 chaos，每台各自一份
+    float stepPhase = 0.0f;
     
     EllenRipley() {
         config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
@@ -429,7 +441,19 @@ struct EllenRipley : rack::engine::Module {
         delayWriteIndex = 0;
     }
     
+    // Bypass 時直通（VCV 2.9.0；MM 版為單音）
+    void processBypass(const ProcessArgs& args) override {
+        float leftInput = inputs[LEFT_AUDIO_INPUT].getVoltage();
+        float rightInput = inputs[RIGHT_AUDIO_INPUT].isConnected() ? inputs[RIGHT_AUDIO_INPUT].getVoltage() : leftInput;
+        outputs[LEFT_AUDIO_OUTPUT].setVoltage(leftInput);
+        outputs[RIGHT_AUDIO_OUTPUT].setVoltage(rightInput);
+    }
+
     void process(const ProcessArgs& args) override {
+        // Defensive checks
+        if (args.sampleRate <= 0) return;
+        if (!std::isfinite(args.sampleTime)) return;
+
         delayChaosMod = params[DELAY_CHAOS_PARAM].getValue() > 0.5f;
         grainChaosMod = params[GRAIN_CHAOS_PARAM].getValue() > 0.5f;
         reverbChaosMod = params[REVERB_CHAOS_PARAM].getValue() > 0.5f;
@@ -448,8 +472,6 @@ struct EllenRipley : rack::engine::Module {
         
         float chaosOutput;
         if (chaosStep) {
-            static float lastStep = 0.0f;
-            static float stepPhase = 0.0f;
             float stepRate = chaosRate * 10.0f;
             stepPhase += stepRate / args.sampleRate;
             if (stepPhase >= 1.0f) {
@@ -470,6 +492,8 @@ struct EllenRipley : rack::engine::Module {
         
         float leftInput = inputs[LEFT_AUDIO_INPUT].getVoltage();
         float rightInput = inputs[RIGHT_AUDIO_INPUT].isConnected() ? inputs[RIGHT_AUDIO_INPUT].getVoltage() : leftInput;
+        if (!std::isfinite(leftInput)) leftInput = 0.0f;
+        if (!std::isfinite(rightInput)) rightInput = 0.0f;
         
         float delayTimeL = params[DELAY_TIME_L_PARAM].getValue();
         if (inputs[DELAY_TIME_L_CV_INPUT].isConnected()) {
@@ -578,6 +602,10 @@ struct EllenRipley : rack::engine::Module {
         leftDelayBuffer[delayWriteIndex] += leftReverbOutput * reverbFeedbackAmount;
         rightDelayBuffer[delayWriteIndex] += rightReverbOutput * reverbFeedbackAmount;
         
+        // Final output validation
+        if (!std::isfinite(leftFinal)) leftFinal = 0.0f;
+        if (!std::isfinite(rightFinal)) rightFinal = 0.0f;
+
         outputs[LEFT_AUDIO_OUTPUT].setVoltage(leftFinal);
         outputs[RIGHT_AUDIO_OUTPUT].setVoltage(rightFinal);
     }

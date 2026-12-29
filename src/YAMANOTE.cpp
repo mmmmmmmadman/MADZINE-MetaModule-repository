@@ -58,7 +58,14 @@ struct YAMANOTE : Module {
         LIGHTS_LEN
     };
 
-    static constexpr int MAX_POLY = 16;
+    static constexpr int MAX_POLY = PORT_MAX_CHANNELS;  // MetaModule：一條線最多 4 聲道
+
+    // Send 累積資料（供右側 YAMANOTE 透過 expander 讀取）
+    float expanderSendAL[MAX_POLY] = {0};
+    float expanderSendAR[MAX_POLY] = {0};
+    float expanderSendBL[MAX_POLY] = {0};
+    float expanderSendBR[MAX_POLY] = {0};
+    int expanderSendChannels = 0;
 
     YAMANOTE() {
         config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
@@ -115,6 +122,10 @@ struct YAMANOTE : Module {
         outputs[MIX_L_OUTPUT].setChannels(maxChannels);
         outputs[MIX_R_OUTPUT].setChannels(maxChannels);
 
+        // 左側相鄰的 YAMANOTE（未相鄰時為 null）
+        Module* leftMod = leftExpander.module;
+        YAMANOTE* leftYam = (leftMod && leftMod->model == modelYAMANOTE) ? dynamic_cast<YAMANOTE*>(leftMod) : nullptr;
+
         // Process each polyphonic channel
         for (int c = 0; c < maxChannels; c++) {
             float sendAL = 0.0f, sendAR = 0.0f;
@@ -151,11 +162,38 @@ struct YAMANOTE : Module {
                 sendBR += inputR * sendBLevel;
             }
 
-            // Set send outputs
-            outputs[SEND_A_L_OUTPUT].setVoltage(sendAL, c);
-            outputs[SEND_A_R_OUTPUT].setVoltage(sendAR, c);
-            outputs[SEND_B_L_OUTPUT].setVoltage(sendBL, c);
-            outputs[SEND_B_R_OUTPUT].setVoltage(sendBR, c);
+            // 從左邊 YAMANOTE 讀取 Send 累積信號（透過 Expander）
+            float leftSendAL = 0.0f, leftSendAR = 0.0f;
+            float leftSendBL = 0.0f, leftSendBR = 0.0f;
+            if (leftYam && c < leftYam->expanderSendChannels) {
+                leftSendAL = leftYam->expanderSendAL[c];
+                leftSendAR = leftYam->expanderSendAR[c];
+                leftSendBL = leftYam->expanderSendBL[c];
+                leftSendBR = leftYam->expanderSendBR[c];
+            }
+
+            // Send 輸出 = 自己的 CH Send + 左邊累積的 Send
+            float totalSendAL = sendAL + leftSendAL;
+            float totalSendAR = sendAR + leftSendAR;
+            float totalSendBL = sendBL + leftSendBL;
+            float totalSendBR = sendBR + leftSendBR;
+
+            // 防爆音：限制輸出在 ±10V
+            totalSendAL = clamp(totalSendAL, -10.f, 10.f);
+            totalSendAR = clamp(totalSendAR, -10.f, 10.f);
+            totalSendBL = clamp(totalSendBL, -10.f, 10.f);
+            totalSendBR = clamp(totalSendBR, -10.f, 10.f);
+
+            outputs[SEND_A_L_OUTPUT].setVoltage(totalSendAL, c);
+            outputs[SEND_A_R_OUTPUT].setVoltage(totalSendAR, c);
+            outputs[SEND_B_L_OUTPUT].setVoltage(totalSendBL, c);
+            outputs[SEND_B_R_OUTPUT].setVoltage(totalSendBR, c);
+
+            // 儲存 Send 累積值供右邊 YAMANOTE 讀取
+            expanderSendAL[c] = totalSendAL;
+            expanderSendAR[c] = totalSendAR;
+            expanderSendBL[c] = totalSendBL;
+            expanderSendBR[c] = totalSendBR;
 
             // Process returns and chain
             float returnAL = 0.0f, returnAR = 0.0f;
@@ -198,13 +236,16 @@ struct YAMANOTE : Module {
                 chainR = inputs[CHAIN_R_INPUT].getPolyVoltage(useChan);
             }
 
-            // Mix outputs
-            mixL = returnAL + returnBL + chainL;
-            mixR = returnAR + returnBR + chainR;
+            // Mix outputs（防爆音：限制在 ±10V）
+            mixL = clamp(returnAL + returnBL + chainL, -10.f, 10.f);
+            mixR = clamp(returnAR + returnBR + chainR, -10.f, 10.f);
 
             outputs[MIX_L_OUTPUT].setVoltage(mixL, c);
             outputs[MIX_R_OUTPUT].setVoltage(mixR, c);
         }
+
+        // 供右側 YAMANOTE 讀取
+        expanderSendChannels = maxChannels;
     }
 
     void processBypass(const ProcessArgs& args) override {

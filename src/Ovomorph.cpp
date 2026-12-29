@@ -149,6 +149,14 @@ struct Ovomorph : Module {
         chaosGen.reset(); leftReverbProcessor.reset(); rightReverbProcessor.reset();
     }
 
+    // Bypass 時直通（VCV 2.9.0；MM 版為單音）
+    void processBypass(const ProcessArgs& args) override {
+        float leftInput = inputs[LEFT_INPUT].getVoltage();
+        float rightInput = inputs[RIGHT_INPUT].isConnected() ? inputs[RIGHT_INPUT].getVoltage() : leftInput;
+        outputs[LEFT_OUTPUT].setVoltage(leftInput);
+        outputs[RIGHT_OUTPUT].setVoltage(rightInput);
+    }
+
     void process(const ProcessArgs& args) override {
         if (args.sampleRate <= 0) return;
 
@@ -161,14 +169,16 @@ struct Ovomorph : Module {
         chaosRate = clamp(chaosRate, 0.01f, 2.0f);
 
         bool chaosEnabled = chaosAmount > 0.0f;
-        float chaosRaw = 0.0f, chaosSH = 0.0f;
-        if (chaosEnabled) {
-            chaosRaw = chaosGen.process(chaosRate) * chaosAmount;
-            shPhase += chaosRate * 10.0f / args.sampleRate;
-            if (shPhase >= 1.0f) { lastSHValue = chaosRaw; shPhase = 0.0f; }
-            chaosSH = lastSHValue;
-        }
-        outputs[CHAOS_OUTPUT].setVoltage(chaosRaw * 5.0f);
+        // generator 永遠運作，產生未衰減的原始值供 output 使用
+        float chaosUnscaled = chaosGen.process(chaosRate);
+        // 衰減值供 audio 內部處理使用（旋鈕控制擾動深度）
+        float chaosRaw = chaosUnscaled * chaosAmount;
+        // S&H：相位永遠推進，存原始未衰減值
+        float shRate = chaosRate * 10.0f;
+        shPhase += shRate / args.sampleRate;
+        if (shPhase >= 1.0f) { lastSHValue = chaosUnscaled; shPhase = 0.0f; }
+        float chaosSH = lastSHValue;
+        outputs[CHAOS_OUTPUT].setVoltage(chaosUnscaled * 5.0f);
         outputs[SH_OUTPUT].setVoltage(chaosSH * 5.0f);
 
         float leftInput = inputs[LEFT_INPUT].getVoltage();

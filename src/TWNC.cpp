@@ -45,13 +45,13 @@ void generateTechnoEuclideanRhythm(bool pattern[], int length, int fill, int shi
             temp[i] = pattern[i];
         }
         for (int i = 0; i < length; ++i) {
-            int newIndex = (i + shift) % length;
-            pattern[newIndex] = temp[i];
+            int oldIndex = (i + shift) % length;
+            pattern[i] = temp[oldIndex];
         }
     }
 }
 
-template <int QUALITY = 8>
+template <int QUALITY = 6>
 struct PinkNoiseGenerator {
     int frame = -1;
     float values[QUALITY] = {};
@@ -145,60 +145,177 @@ struct UnifiedEnvelope {
     }
 };
 
-struct SimpleLPG {
-    dsp::SchmittTrigger trigger;
-    dsp::BiquadFilter lpf;
-    UnifiedEnvelope envelope;
-    float sampleRate = 44100.0f;
-    
-    void setSampleRate(float sr) {
-        sampleRate = sr;
+namespace {
+namespace ripples
+{
+struct SOSCoefficients
+{
+    float b[3];
+    float a[2];
+};
+
+template <typename T, int max_num_sections>
+class SOSFilter
+{
+public:
+    SOSFilter()
+    {
+        Init(0);
     }
-    
-    void reset() {
-        trigger.reset();
-        envelope.reset();
+    SOSFilter(int num_sections)
+    {
+        Init(num_sections);
     }
-    
-    float process(float triggerInput, float decayParam, float input, float vcaAmount, float sampleTime) {
-        float decayTime = 0.001f + decayParam * 0.399f;
-        float shapeParam = 0.5f;
+    void Init(int num_sections)
+    {
+        num_sections_ = num_sections;
+        Reset();
+    }
+    void Init(int num_sections, const SOSCoefficients* sections)
+    {
+        num_sections_ = num_sections;
+        Reset();
+        SetCoefficients(sections);
+    }
+    void Reset()
+    {
+        for (int n = 0; n < num_sections_; n++)
+        {
+            x_[n][0] = 0.f;
+            x_[n][1] = 0.f;
+            x_[n][2] = 0.f;
+        }
+        x_[num_sections_][0] = 0.f;
+        x_[num_sections_][1] = 0.f;
+        x_[num_sections_][2] = 0.f;
+    }
+    void SetCoefficients(const SOSCoefficients* sections)
+    {
+        for (int n = 0; n < num_sections_; n++)
+        {
+            sections_[n].b[0] = sections[n].b[0];
+            sections_[n].b[1] = sections[n].b[1];
+            sections_[n].b[2] = sections[n].b[2];
+            sections_[n].a[0] = sections[n].a[0];
+            sections_[n].a[1] = sections[n].a[1];
+        }
+    }
+    T Process(T in)
+    {
+        for (int n = 0; n < num_sections_; n++)
+        {
+            x_[n][2] = x_[n][1];
+            x_[n][1] = x_[n][0];
+            x_[n][0] = in;
+            T out = 0.f;
+            out += sections_[n].b[0] * x_[n][0];
+            out += sections_[n].b[1] * x_[n][1];
+            out += sections_[n].b[2] * x_[n][2];
+            out -= sections_[n].a[0] * x_[n+1][0];
+            out -= sections_[n].a[1] * x_[n+1][1];
+            in = out;
+        }
+        x_[num_sections_][2] = x_[num_sections_][1];
+        x_[num_sections_][1] = x_[num_sections_][0];
+        x_[num_sections_][0] = in;
+        return in;
+    }
+protected:
+    int num_sections_;
+    SOSCoefficients sections_[max_num_sections];
+    T x_[max_num_sections + 1][3];
+};
+
+template <typename T>
+class AAFilter
+{
+public:
+    void Init(float sample_rate)
+    {
+        InitFilter(sample_rate);
+    }
+
+    T ProcessUp(T in)
+    {
+        return up_filter_.Process(in);
+    }
+
+    T ProcessDown(T in)
+    {
+        return down_filter_.Process(in);
+    }
+
+    int GetOversamplingFactor(void)
+    {
+        return oversampling_factor_;
+    }
+
+protected:
+    static constexpr int kMaxNumSections = 7;
+
+    SOSFilter<T, kMaxNumSections> up_filter_;
+    SOSFilter<T, kMaxNumSections> down_filter_;
+    int oversampling_factor_;
+
+    void InitFilter(float sample_rate)
+    {
+        const SOSCoefficients kFilter48000x3[6] = 
+        {
+            { {1.96007199e-04,  3.15285921e-04,  1.96007199e-04,  }, {-1.49750952e+00, 5.79487424e-01,  } },
+            { {1.00000000e+00,  1.64502383e-01,  1.00000000e+00,  }, {-1.43900370e+00, 6.63196513e-01,  } },
+            { {1.00000000e+00,  -5.92180251e-01, 1.00000000e+00,  }, {-1.36241892e+00, 7.75058824e-01,  } },
+            { {1.00000000e+00,  -9.07488127e-01, 1.00000000e+00,  }, {-1.30223398e+00, 8.69165582e-01,  } },
+            { {1.00000000e+00,  -1.04177534e+00, 1.00000000e+00,  }, {-1.26951947e+00, 9.34679234e-01,  } },
+            { {1.00000000e+00,  -1.09276235e+00, 1.00000000e+00,  }, {-1.26454687e+00, 9.80322986e-01,  } },
+        };
         
-        float env = envelope.process(sampleTime, triggerInput, decayTime, shapeParam);
-        
-        float cutoffFreq = 200.0f + env * 18000.0f;
-        lpf.setParameters(dsp::BiquadFilter::LOWPASS, cutoffFreq / sampleRate, 0.707f, 1.0f);
-        
-        float filtered = lpf.process(input);
-        float level = vcaAmount * env;
-        return filtered * level;
+        up_filter_.Init(6, kFilter48000x3);
+        down_filter_.Init(6, kFilter48000x3);
+        oversampling_factor_ = 3;
     }
 };
 
-struct SimpleSineVCO {
+}
+
+struct OversampledSineVCO {
     float phase = 0.0f;
     float sampleRate = 44100.0f;
+    ripples::AAFilter<float> aa_filter_;
+    
+    OversampledSineVCO() {
+        setSampleRate(44100.0f);
+    }
     
     void setSampleRate(float sr) {
         sampleRate = sr;
+        aa_filter_.Init(sr);
     }
     
     float process(float freq_hz, float fm_cv) {
+        int oversampling_factor = aa_filter_.GetOversamplingFactor();
+        float output = 0.0f;
+
+        // MetaModule: freq_hz 與 fm_cv 在同一個樣本內不變，pow 只算一次，結果相同
         float modulated_freq = freq_hz * std::pow(2.0f, fm_cv);
-        modulated_freq = clamp(modulated_freq, 1.0f, sampleRate * 0.45f);
+        modulated_freq = clamp(modulated_freq, 1.0f, sampleRate * oversampling_factor * 0.45f);
+        float delta_phase = modulated_freq / (sampleRate * oversampling_factor);
         
-        float delta_phase = modulated_freq / sampleRate;
-        
-        phase += delta_phase;
-        if (phase >= 1.0f) {
-            phase -= 1.0f;
+        for (int i = 0; i < oversampling_factor; i++) {
+            phase += delta_phase;
+            if (phase >= 1.0f) {
+                phase -= 1.0f;
+            }
+            
+            float sine_wave = std::sin(2.0f * (float)M_PI * phase);
+            
+            sine_wave = aa_filter_.ProcessUp(sine_wave);
+            output = aa_filter_.ProcessDown(sine_wave);
         }
         
-        float sine_wave = std::sin(2.0f * M_PI * phase);
-        
-        return sine_wave * 5.0f;
+        return output * 5.0f;
     }
 };
+} // namespace
 
 struct TWNC : Module {
     enum ParamId {
@@ -254,13 +371,12 @@ struct TWNC : Module {
     dsp::PulseGenerator track1FlashPulse;
     dsp::PulseGenerator track2FlashPulse;
     
-    SimpleSineVCO sineVCO;
-    SimpleSineVCO sineVCO2;
-    PinkNoiseGenerator<8> pinkNoiseGenerator;
-    PinkNoiseGenerator<8> pinkNoiseGenerator2;
+    OversampledSineVCO sineVCO;
+    OversampledSineVCO sineVCO2;
+    PinkNoiseGenerator<6> pinkNoiseGenerator;
+    PinkNoiseGenerator<6> pinkNoiseGenerator2;
     float lastPink = 0.0f;
     float lastPink2 = 0.0f;
-    SimpleLPG lpg;
 
     struct QuarterNoteClock {
         int currentStep = 0;
@@ -473,14 +589,12 @@ struct TWNC : Module {
         
         sineVCO.setSampleRate(44100.0f);
         sineVCO2.setSampleRate(44100.0f);
-        lpg.setSampleRate(44100.0f);
     }
 
     void onSampleRateChange() override {
         float sr = APP->engine->getSampleRate();
         sineVCO.setSampleRate(sr);
         sineVCO2.setSampleRate(sr);
-        lpg.setSampleRate(sr);
     }
 
     void onReset() override {
@@ -491,7 +605,6 @@ struct TWNC : Module {
         }
         quarterClock.reset();
         mainVCA.reset();
-        lpg.reset();
     }
 
     void process(const ProcessArgs& args) override {
@@ -588,12 +701,9 @@ struct TWNC : Module {
                 pinkNoise *= noiseGain * 0.8f;
                 blueNoise *= noiseGain * 1.5f;
                 
-                float selectedNoise = (noiseMixParam < 0.5f) ? pinkNoise : blueNoise;
-                float noiseFMAmount = noiseMixParam;
-                float scaledNoiseInput = selectedNoise * noiseFMAmount;
+                float mixedNoise = pinkNoise * (1.0f - noiseMixParam) + blueNoise * noiseMixParam;
                 
                 float fmAmount = params[TRACK1_FM_AMT_PARAM].getValue();
-                float processedFM = lpg.process(triggerOutput, 0.001f + decayParam * 0.399f, scaledNoiseInput, fmAmount, args.sampleTime);
                 
                 float freqParam = params[TRACK1_FREQ_PARAM].getValue();
                 if (inputs[DRUM_FREQ_CV_INPUT].isConnected()) {
@@ -601,7 +711,8 @@ struct TWNC : Module {
                 }
                 freqParam = std::pow(2.0f, freqParam);
                 float envelopeFM = envelopeOutput * fmAmount * 4.0f;
-                float totalFM = envelopeFM + processedFM;
+                float noiseFM = mixedNoise * noiseMixParam * 0.5f;
+                float totalFM = envelopeFM + noiseFM;
                 
                 float audioOutput = sineVCO.process(freqParam, totalFM);
                 

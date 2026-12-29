@@ -1,7 +1,7 @@
 # MADZINE MetaModule 移植指南
 
-版本：2.6.0
-更新日期：2026-03-31
+版本：2.9.0
+更新日期：2026-12-29
 
 ---
 
@@ -149,7 +149,6 @@ addChild(createLightCentered<MediumLight<GreenRedLight>>(...));
 | Runshow | ✅ | |
 | DECAPyramid | ✅ | |
 | KEN | ✅ | |
-| Launchpad | ✅ | |
 | Pyramid | ✅ | |
 | SongMode | ✅ | |
 | UniversalRhythm | ✅ | UI偏移+vector已修正 |
@@ -162,6 +161,11 @@ addChild(createLightCentered<MediumLight<GreenRedLight>>(...));
 | ALEXANDERPLATZ | ✅ | v2.5.0 新增 |
 | SHINJUKU | ✅ | v2.5.0 新增，需移除自訂 Widget |
 | UniRhythm | ✅ | v2.5.0 新增，需移除 std::vector |
+| MADREPEATER | ✅ | v2.9.0 新增，可向右串接 F |
+| F | ✅ | v2.9.0 新增，MADREPEATER 的 expander |
+
+未納入外掛：Launchpad（v2.9.0 移出，原始碼保留在 src/）、Portal（需 16 聲道，平台上限 4）、Manual。
+需要 SDK api-v2.4.1、韌體 2.4.0 以上。
 
 ---
 

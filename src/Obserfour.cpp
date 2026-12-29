@@ -249,7 +249,7 @@ struct ObserfourWidget : ModuleWidget {
         
         box.size = Vec(8 * RACK_GRID_WIDTH, RACK_GRID_HEIGHT);
         
-        addParam(createParamCentered<VCVButton>(Vec(100, 13), module, Obserfour::TRIG_PARAM));
+        addParam(createParamCentered<VCVLatch>(Vec(100, 13), module, Obserfour::TRIG_PARAM));
         addChild(createLightCentered<MediumLight<RedLight>>(Vec(100, 13), module, Obserfour::TRIG_LIGHT));
         
         ObserfourScopeDisplay* scopeDisplay = new ObserfourScopeDisplay();

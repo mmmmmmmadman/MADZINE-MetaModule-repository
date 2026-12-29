@@ -1,26 +1,38 @@
 #include "plugin.hpp"
+#include <algorithm>
+#include <cmath>
+#include <initializer_list>
 
+// 固定容量容器：MetaModule 的 process() 不可配置記憶體，介面與 VCV 版使用的 std::vector 相同
+namespace {
+template <typename T, int CAP>
+struct FixedVec {
+    T data[CAP] = {};
+    int count = 0;
+
+    FixedVec() {}
+    FixedVec(int n, T value) { for (int i = 0; i < n && i < CAP; i++) push_back(value); }
+    FixedVec(std::initializer_list<T> list) { for (T v : list) push_back(v); }
+
+    void push_back(T value) { if (count < CAP) data[count++] = value; }
+    void clear() { count = 0; }
+    int size() const { return count; }
+    bool empty() const { return count == 0; }
+    T& operator[](int i) { return data[i]; }
+    const T& operator[](int i) const { return data[i]; }
+    T* begin() { return data; }
+    T* end() { return data + count; }
+    const T* begin() const { return data; }
+    const T* end() const { return data + count; }
+};
+} // namespace
+
+namespace {
 struct DensityParamQuantity : ParamQuantity {
     std::string getDisplayValueString() override {
         float value = getValue();
-        int steps, primaryKnobs;
-        
-        if (value < 0.2f) {
-            steps = 8 + (int)(value * 20);
-            primaryKnobs = 2;
-        } else if (value < 0.4f) {
-            steps = 12 + (int)((value - 0.2f) * 40);
-            primaryKnobs = 3;
-        } else if (value < 0.6f) {
-            steps = 20 + (int)((value - 0.4f) * 40);
-            primaryKnobs = 4;
-        } else {
-            steps = 28 + (int)((value - 0.6f) * 50.1f);
-            primaryKnobs = 5;
-        }
-        steps = clamp(steps, 8, 48);
-        
-        return string::f("%d knobs, %d steps", primaryKnobs, steps);
+        int primaryKnobs = (value < 0.2f) ? 2 : (value < 0.4f) ? 3 : (value < 0.6f) ? 4 : 5;
+        return string::f("%d knobs", primaryKnobs);
     }
 };
 
@@ -37,34 +49,23 @@ struct DivMultParamQuantity : ParamQuantity {
     }
 };
 
-void generateMADDYEuclideanRhythm(bool pattern[], int length, int fill, int shift) {
-    for (int i = 0; i < 32; ++i) {
-        pattern[i] = false;
-    }
-    if (fill == 0 || length == 0) return;
+FixedVec<bool, 32> generateMADDYEuclideanRhythm(int length, int fill, int shift) {
+    FixedVec<bool, 32> pattern(length, false);
+    if (fill == 0 || length == 0) return pattern;
     if (fill > length) fill = length;
-
-    shift = shift % length;
-    if (shift < 0) shift += length;
 
     for (int i = 0; i < fill; ++i) {
         int index = (int)std::floor((float)i * length / fill);
         pattern[index] = true;
     }
     
-    if (shift > 0) {
-        bool temp[32];
-        for (int i = 0; i < length; ++i) {
-            temp[i] = pattern[i];
-        }
-        for (int i = 0; i < length; ++i) {
-            int newIndex = (i + shift) % length;
-            pattern[newIndex] = temp[i];
-        }
-    }
+    std::rotate(pattern.begin(), pattern.begin() + shift % length, pattern.end());
+    return pattern;
 }
+} // namespace
 
 struct MADDY : Module {
+
     enum ParamId {
         FREQ_PARAM,
         SWING_PARAM,
@@ -78,15 +79,14 @@ struct MADDY : Module {
         TRACK3_DIVMULT_PARAM,
         K1_PARAM, K2_PARAM, K3_PARAM, K4_PARAM, K5_PARAM,
         MODE_PARAM, DENSITY_PARAM, CHAOS_PARAM, CLOCK_SOURCE_PARAM,
-        MANUAL_RESET_PARAM,
         PARAMS_LEN
     };
     enum InputId {
+        RESET_INPUT,
         INPUTS_LEN
     };
     enum OutputId {
         CLK_OUTPUT,
-        RESET_OUTPUT,
         TRACK1_OUTPUT,
         TRACK2_OUTPUT,
         TRACK3_OUTPUT,
@@ -101,14 +101,19 @@ struct MADDY : Module {
         MODE_LIGHT_RED,
         MODE_LIGHT_GREEN,
         MODE_LIGHT_BLUE,
-        MANUAL_RESET_LIGHT,
+        CLOCK_SOURCE_LIGHT_RED,
+        CLOCK_SOURCE_LIGHT_GREEN,
+        CLOCK_SOURCE_LIGHT_BLUE,
         LIGHTS_LEN
     };
 
     float phase = 0.0f;
-    float swingPhase = 0.0f;
+    float secondPhase = 0.0f;  // SwingLFO style second phase
+    float prevResetTrigger = 0.0f;
+    float lastFreqParam = -100.0f;
+    float cachedFreq = 1.0f;
     dsp::PulseGenerator clockPulse;
-    bool isSwingBeat = false;
+    float prevSwingPulse = 0.0f;  // For detecting rising edge
     
     struct TrackState {
         int divMultValue = 0;
@@ -126,7 +131,8 @@ struct MADDY : Module {
         int length = 16;
         int fill = 4;
         int shift = 0;
-        bool pattern[32];
+        FixedVec<bool, 32> pattern;
+        int patternLength = -1, patternFill = -1, patternShift = -1;
         bool gateState = false;
         dsp::PulseGenerator trigPulse;
         dsp::PulseGenerator patternTrigPulse;
@@ -147,17 +153,17 @@ struct MADDY : Module {
         float currentDecayTime = 1.0f;
         float lastUsedDecayParam = 0.3f;
         bool justTriggered = false;
+        bool startAtFirstStep = false;
 
-        void reset() {
+        void reset(bool resetShift = true) {
             dividedProgressSeconds = 0.0f;
             dividerCount = 0;
             shouldStep = false;
             prevMultipliedGate = false;
             currentStep = 0;
-            shift = 0;
-            for (int i = 0; i < 32; ++i) {
-                pattern[i] = false;
-            }
+            startAtFirstStep = true;
+            if (resetShift) shift = 0;
+            pattern.clear();
             gateState = false;
             envelopePhase = IDLE;
             envelopeOutput = 0.0f;
@@ -237,8 +243,13 @@ struct MADDY : Module {
         }
         
         void stepTrack() {
-               currentStep = (currentStep + 1) % length;
-               gateState = pattern[currentStep];
+               if (startAtFirstStep) {
+                   currentStep = 0;
+                   startAtFirstStep = false;
+               } else {
+                   currentStep = (currentStep + 1) % length;
+               }
+               gateState = !pattern.empty() && pattern[currentStep];
                if (gateState) {
                   trigPulse.trigger(0.001f);
                   envelopePhase = ATTACK;
@@ -295,25 +306,12 @@ struct MADDY : Module {
 
     struct ChainedSequence {
         int currentTrackIndex = 0;
-        int trackIndices[4];
-        int trackCount = 0;
+        FixedVec<int, 4> trackIndices;
         int globalClockCount = 0;
         int trackStartClock[3] = {0, 0, 0};
         dsp::PulseGenerator chainTrigPulse;
-        dsp::PulseGenerator clockPulse;
+	dsp::PulseGenerator clockPulse;
 
-        ChainedSequence() {
-            for (int i = 0; i < 4; ++i) {
-                trackIndices[i] = -1;
-            }
-        }
-        
-        void setTrackIndices(int indices[], int count) {
-            trackCount = count;
-            for (int i = 0; i < count && i < 4; ++i) {
-                trackIndices[i] = indices[i];
-            }
-        }
         
         void reset() {
             currentTrackIndex = 0;
@@ -322,7 +320,7 @@ struct MADDY : Module {
                 trackStartClock[i] = 0;
             }
             chainTrigPulse.reset();
-            clockPulse.reset();
+	    clockPulse.reset();
         }
         
         int calculateTrackCycleClock(const TrackState& track) {
@@ -330,44 +328,44 @@ struct MADDY : Module {
         }
         
         float processStep(TrackState tracks[], float sampleTime, bool globalClockTriggered, float decayParam, bool& chainTrigger) {
-        chainTrigger = false;
-        if (trackCount == 0) return 0.0f;
+	    chainTrigger = false;
+	    if (trackIndices.empty()) return 0.0f;
     
-        if (globalClockTriggered) {
-            globalClockCount++;
-        }
+	    if (globalClockTriggered) {
+	        globalClockCount++;
+	    }
     
-        if (currentTrackIndex >= trackCount) {
-            currentTrackIndex = 0;
-        }
+	    if (currentTrackIndex >= (int)trackIndices.size()) {
+	        currentTrackIndex = 0;
+	    }
     
-        int activeTrackIdx = trackIndices[currentTrackIndex];
-        if (activeTrackIdx < 0 || activeTrackIdx >= 3) {
-            return 0.0f;
-        }
+	    int activeTrackIdx = trackIndices[currentTrackIndex];
+	    if (activeTrackIdx < 0 || activeTrackIdx >= 3) {
+	        return 0.0f;
+	    }
     
-        TrackState& activeTrack = tracks[activeTrackIdx];
-        int trackCycleClock = calculateTrackCycleClock(activeTrack);
-        int elapsedClock = globalClockCount - trackStartClock[activeTrackIdx];
+	    TrackState& activeTrack = tracks[activeTrackIdx];
+	    int trackCycleClock = calculateTrackCycleClock(activeTrack);
+	    int elapsedClock = globalClockCount - trackStartClock[activeTrackIdx];
     
-        if (elapsedClock >= trackCycleClock) {
-            currentTrackIndex++;
-            if (currentTrackIndex >= trackCount) {
-                currentTrackIndex = 0;
-            }
-            activeTrackIdx = trackIndices[currentTrackIndex];
-            trackStartClock[activeTrackIdx] = globalClockCount;
-            chainTrigger = true;
-            chainTrigPulse.trigger(0.001f);
-        }
+	    if (elapsedClock >= trackCycleClock) {
+	        currentTrackIndex++;
+	        if (currentTrackIndex >= (int)trackIndices.size()) {
+	            currentTrackIndex = 0;
+	        }
+	        activeTrackIdx = trackIndices[currentTrackIndex];
+	        trackStartClock[activeTrackIdx] = globalClockCount;
+	        chainTrigger = true;
+	        chainTrigPulse.trigger(0.001f);
+	    }
     
-        chainTrigger = chainTrigger || chainTrigPulse.process(sampleTime) > 0.0f;
-    if (tracks[activeTrackIdx].trigPulse.process(sampleTime) > 0.0f) {
-        clockPulse.trigger(0.001f);
-        }
+	    chainTrigger = chainTrigger || chainTrigPulse.process(sampleTime) > 0.0f;
+	if (tracks[activeTrackIdx].trigPulse.process(sampleTime) > 0.0f) {
+	    clockPulse.trigger(0.001f);
+	    }
 
-        return tracks[activeTrackIdx].envelopeOutput * 10.0f;
-    }
+	    return tracks[activeTrackIdx].envelopeOutput * 10.0f;
+	}
     };
     ChainedSequence chain12, chain23, chain123;
 
@@ -376,21 +374,25 @@ struct MADDY : Module {
     bool patternClockTriggered = false;
     
     dsp::SchmittTrigger modeTrigger;
+    dsp::SchmittTrigger clockSourceTrigger;
     dsp::PulseGenerator gateOutPulse;
     
-    int currentStep = 0, sequenceLength = 16, stepToKnobMapping[64];
+    int currentStep = 0, sequenceLength = 16, stepToKnobMapping[64] = {};
     float previousVoltage = -999.0f;
     int modeValue = 1;
     int clockSourceValue = 0;
 
+    // Custom pattern support
+    FixedVec<int, 48> customPattern = {0,1,2,0,1,2,3,4,3,4,0,1,2,0,1,2,3,4,3,4,1,3,2,4,0,2,1,3,0,4,2,1};
+
     MADDY() {
         config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
         
-        configParam(FREQ_PARAM, -3.0f, 7.0f, 1.0f, "Frequency", " Hz", 2.0f, 1.0f);
+        configParam(FREQ_PARAM, -3.0f, 7.0f, 2.8073549270629883f, "Frequency", " Hz", 2.0f, 1.0f);
         configParam(SWING_PARAM, 0.0f, 1.0f, 0.0f, "Swing", "°", 0.0f, -90.0f, 180.0f);
-        configParam(LENGTH_PARAM, 1.0f, 32.0f, 16.0f, "Length");
+        configParam(LENGTH_PARAM, 1.0f, 48.0f, 16.0f, "Length");
         getParamQuantity(LENGTH_PARAM)->snapEnabled = true;
-        configParam(DECAY_PARAM, 0.0f, 1.0f, 0.3f, "Decay");
+        configParam(DECAY_PARAM, 0.0f, 1.0f, 0.30000001192092896f, "Decay");
         
         configParam(K1_PARAM, -10.0f, 10.0f, 0.0f, "K1", "V");
         configParam(K2_PARAM, -10.0f, 10.0f, 2.0f, "K2", "V");
@@ -414,24 +416,54 @@ struct MADDY : Module {
         configParam(CLOCK_SOURCE_PARAM, 0.0f, 6.0f, 0.0f, "Clock Source");
         getParamQuantity(CLOCK_SOURCE_PARAM)->snapEnabled = true;
         
+        // Track 1 預設值
+        configParam(TRACK1_FILL_PARAM, 0.0f, 100.0f, 100.0f, "T1 Fill", "%");
+        configParam(TRACK1_DIVMULT_PARAM, -3.0f, 3.0f, 0.0f, "T1 Div/Mult");
+        getParamQuantity(TRACK1_DIVMULT_PARAM)->snapEnabled = true;
+        delete paramQuantities[TRACK1_DIVMULT_PARAM];
+        paramQuantities[TRACK1_DIVMULT_PARAM] = new DivMultParamQuantity;
+        paramQuantities[TRACK1_DIVMULT_PARAM]->module = this;
+        paramQuantities[TRACK1_DIVMULT_PARAM]->paramId = TRACK1_DIVMULT_PARAM;
+        paramQuantities[TRACK1_DIVMULT_PARAM]->minValue = -3.0f;
+        paramQuantities[TRACK1_DIVMULT_PARAM]->maxValue = 3.0f;
+        paramQuantities[TRACK1_DIVMULT_PARAM]->defaultValue = 0.0f;
+        paramQuantities[TRACK1_DIVMULT_PARAM]->name = "T1 Div/Mult";
+        paramQuantities[TRACK1_DIVMULT_PARAM]->snapEnabled = true;
+
+        // Track 2 預設值
+        configParam(TRACK2_FILL_PARAM, 0.0f, 100.0f, 100.0f, "T2 Fill", "%");
+        configParam(TRACK2_DIVMULT_PARAM, -3.0f, 3.0f, 0.0f, "T2 Div/Mult");
+        getParamQuantity(TRACK2_DIVMULT_PARAM)->snapEnabled = true;
+        delete paramQuantities[TRACK2_DIVMULT_PARAM];
+        paramQuantities[TRACK2_DIVMULT_PARAM] = new DivMultParamQuantity;
+        paramQuantities[TRACK2_DIVMULT_PARAM]->module = this;
+        paramQuantities[TRACK2_DIVMULT_PARAM]->paramId = TRACK2_DIVMULT_PARAM;
+        paramQuantities[TRACK2_DIVMULT_PARAM]->minValue = -3.0f;
+        paramQuantities[TRACK2_DIVMULT_PARAM]->maxValue = 3.0f;
+        paramQuantities[TRACK2_DIVMULT_PARAM]->defaultValue = 0.0f;
+        paramQuantities[TRACK2_DIVMULT_PARAM]->name = "T2 Div/Mult";
+        paramQuantities[TRACK2_DIVMULT_PARAM]->snapEnabled = true;
+
+        // Track 3 預設值
+        configParam(TRACK3_FILL_PARAM, 0.0f, 100.0f, 100.0f, "T3 Fill", "%");
+        configParam(TRACK3_DIVMULT_PARAM, -3.0f, 3.0f, 0.0f, "T3 Div/Mult");
+        getParamQuantity(TRACK3_DIVMULT_PARAM)->snapEnabled = true;
+        delete paramQuantities[TRACK3_DIVMULT_PARAM];
+        paramQuantities[TRACK3_DIVMULT_PARAM] = new DivMultParamQuantity;
+        paramQuantities[TRACK3_DIVMULT_PARAM]->module = this;
+        paramQuantities[TRACK3_DIVMULT_PARAM]->paramId = TRACK3_DIVMULT_PARAM;
+        paramQuantities[TRACK3_DIVMULT_PARAM]->maxValue = 3.0f;
+        paramQuantities[TRACK3_DIVMULT_PARAM]->minValue = -3.0f;
+        paramQuantities[TRACK3_DIVMULT_PARAM]->defaultValue = 0.0f;
+        paramQuantities[TRACK3_DIVMULT_PARAM]->name = "T3 Div/Mult";
+        paramQuantities[TRACK3_DIVMULT_PARAM]->snapEnabled = true;
+
         for (int i = 0; i < 3; ++i) {
-            configParam(TRACK1_FILL_PARAM + i * 2, 0.0f, 100.0f, 25.0f, string::f("T%d Fill", i+1), "%");
-            configParam(TRACK1_DIVMULT_PARAM + i * 2, -3.0f, 3.0f, 0.0f, string::f("T%d Div/Mult", i+1));
-            getParamQuantity(TRACK1_DIVMULT_PARAM + i * 2)->snapEnabled = true;
-            delete paramQuantities[TRACK1_DIVMULT_PARAM + i * 2];
-            paramQuantities[TRACK1_DIVMULT_PARAM + i * 2] = new DivMultParamQuantity;
-            paramQuantities[TRACK1_DIVMULT_PARAM + i * 2]->module = this;
-            paramQuantities[TRACK1_DIVMULT_PARAM + i * 2]->paramId = TRACK1_DIVMULT_PARAM + i * 2;
-            paramQuantities[TRACK1_DIVMULT_PARAM + i * 2]->minValue = -3.0f;
-            paramQuantities[TRACK1_DIVMULT_PARAM + i * 2]->maxValue = 3.0f;
-            paramQuantities[TRACK1_DIVMULT_PARAM + i * 2]->defaultValue = 0.0f;
-            paramQuantities[TRACK1_DIVMULT_PARAM + i * 2]->name = string::f("T%d Div/Mult", i+1);
-            paramQuantities[TRACK1_DIVMULT_PARAM + i * 2]->snapEnabled = true;
             
             configOutput(TRACK1_OUTPUT + i, string::f("T%d Trigger", i+1));
         }
         
-        configOutput(RESET_OUTPUT, "Reset");
+        configInput(RESET_INPUT, "Reset");
         configOutput(CLK_OUTPUT, "Clock");
         configOutput(CHAIN_12_OUTPUT, "Chain 1+2");
         configOutput(CHAIN_23_OUTPUT, "Chain 2+3");
@@ -442,15 +474,13 @@ struct MADDY : Module {
         configLight(MODE_LIGHT_RED, "Mode Red");
         configLight(MODE_LIGHT_GREEN, "Mode Green");
         configLight(MODE_LIGHT_BLUE, "Mode Blue");
-        configParam(MANUAL_RESET_PARAM, 0.0f, 1.0f, 0.0f, "Manual Reset");
-        configLight(MANUAL_RESET_LIGHT, "Manual Reset Light");
+        configLight(CLOCK_SOURCE_LIGHT_RED, "Clock Source Red");
+        configLight(CLOCK_SOURCE_LIGHT_GREEN, "Clock Source Green");
+        configLight(CLOCK_SOURCE_LIGHT_BLUE, "Clock Source Blue");
 
-        int chain12_indices[] = {0, 1};
-        chain12.setTrackIndices(chain12_indices, 2);
-        int chain23_indices[] = {1, 2};
-        chain23.setTrackIndices(chain23_indices, 2);
-        int chain123_indices[] = {0, 1, 0, 2};
-        chain123.setTrackIndices(chain123_indices, 4);
+        chain12.trackIndices = {0, 1};
+        chain23.trackIndices = {1, 2};
+        chain123.trackIndices = {0, 1, 0, 2};
         
         generateMapping();
     }
@@ -458,25 +488,12 @@ struct MADDY : Module {
     void generateMapping() {
         float density = params[DENSITY_PARAM].getValue();
         float chaos = params[CHAOS_PARAM].getValue();
-        
-        if (density < 0.2f) {
-            sequenceLength = 8 + (int)(density * 20);
-        } else if (density < 0.4f) {
-            sequenceLength = 12 + (int)((density - 0.2f) * 40);
-        } else if (density < 0.6f) {
-            sequenceLength = 20 + (int)((density - 0.4f) * 40);
-        } else {
-            sequenceLength = 28 + (int)((density - 0.6f) * 50.1f);
-        }
-        sequenceLength = clamp(sequenceLength, 8, 48);
-        
-        if (chaos > 0.0f) {
-            float chaosRange = chaos * sequenceLength * 0.5f;
-            float randomOffset = (random::uniform() - 0.5f) * 2.0f * chaosRange;
-            sequenceLength += (int)randomOffset;
-            sequenceLength = clamp(sequenceLength, 4, 64);
-        }
-        
+
+        // sequenceLength 由 LENGTH_PARAM 決定（與 Euclidean 同步）
+        sequenceLength = (int)params[LENGTH_PARAM].getValue();
+        sequenceLength = clamp(sequenceLength, 1, 48);
+
+        // density 只決定使用幾個旋鈕
         int primaryKnobs = (density < 0.2f) ? 2 : (density < 0.4f) ? 3 : (density < 0.6f) ? 4 : 5;
         
         for (int i = 0; i < 64; i++) stepToKnobMapping[i] = 0;
@@ -487,10 +504,17 @@ struct MADDY : Module {
                     stepToKnobMapping[i] = i % primaryKnobs;
                 }
                 break;
-            case 1: {
-                int minimalistPattern[32] = {0,1,2,0,1,2,3,4,3,4,0,1,2,0,1,2,3,4,3,4,1,3,2,4,0,2,1,3,0,4,2,1};
-                for (int i = 0; i < sequenceLength; i++) {
-                    stepToKnobMapping[i] = minimalistPattern[i % 32] % primaryKnobs;
+            case 1: { // Custom - use customPattern
+                int patternLen = customPattern.size();
+                if (patternLen == 0) {
+                    for (int i = 0; i < sequenceLength; i++) {
+                        stepToKnobMapping[i] = i % primaryKnobs;
+                    }
+                } else {
+                    for (int i = 0; i < sequenceLength; i++) {
+                        int val = customPattern[i % patternLen];
+                        stepToKnobMapping[i] = clamp(val % primaryKnobs, 0, primaryKnobs - 1);
+                    }
                 }
                 break;
             }
@@ -503,129 +527,162 @@ struct MADDY : Module {
             }
         }
         
-        if (chaos > 0.3f) {
-            int chaosSteps = (int)(chaos * sequenceLength * 0.3f);
+        if (chaos > 0.0f) {
+            int chaosSteps = (int)(chaos * sequenceLength * 0.5f);
             for (int i = 0; i < chaosSteps; i++) {
                 int randomStep = random::u32() % sequenceLength;
-                stepToKnobMapping[randomStep] = random::u32() % 5;
+                if (chaos > 0.5f && primaryKnobs < 5) {
+                    // Select knobs outside the density range
+                    stepToKnobMapping[randomStep] = primaryKnobs + (random::u32() % (5 - primaryKnobs));
+                } else {
+                    stepToKnobMapping[randomStep] = random::u32() % 5;
+                }
             }
         }
     }
 
-    void onReset() override {
+    void resetState(bool resetShift) {
         phase = 0.0f;
-        swingPhase = 0.0f;
-        isSwingBeat = false;
+        secondPhase = 0.0f;
+        prevSwingPulse = 0.0f;
         globalClockSeconds = 0.5f;
         for (int i = 0; i < 3; ++i) {
-            tracks[i].reset();
+            tracks[i].reset(resetShift);
         }
         chain12.reset();
         chain23.reset();
         chain123.reset();
-        
+
         currentStep = 0;
         generateMapping();
         previousVoltage = -999.0f;
     }
 
-    json_t* dataToJson() override {
+    void onReset() override {
+        resetState(true);
+    }
+
+json_t* dataToJson() override {
         json_t* rootJ = json_object();
         json_object_set_new(rootJ, "modeValue", json_integer(modeValue));
         json_object_set_new(rootJ, "clockSourceValue", json_integer(clockSourceValue));
-        
+
+        // 儲存所有軌道的攻擊時間
         json_t* attackTimesJ = json_array();
         for (int i = 0; i < 3; ++i) {
             json_array_append_new(attackTimesJ, json_real(tracks[i].attackTime));
         }
         json_object_set_new(rootJ, "attackTimes", attackTimesJ);
 
-        json_t* shiftsJ = json_array();
-        for (int i = 0; i < 3; ++i) {
-            json_array_append_new(shiftsJ, json_integer(tracks[i].shift));
+	// 儲存所有軌道的 shift 設定
+	json_t* shiftsJ = json_array();
+	for (int i = 0; i < 3; ++i) {
+   	 json_array_append_new(shiftsJ, json_integer(tracks[i].shift));
+	}
+	json_object_set_new(rootJ, "shifts", shiftsJ);
+
+        // 儲存 customPattern
+        json_t* customPatternJ = json_array();
+        for (int step : customPattern) {
+            json_array_append_new(customPatternJ, json_integer(step));
         }
-        json_object_set_new(rootJ, "shifts", shiftsJ);
-        
+        json_object_set_new(rootJ, "customPattern", customPatternJ);
+
         return rootJ;
     }
 
     void dataFromJson(json_t* rootJ) override {
-        json_t* modeJ = json_object_get(rootJ, "modeValue");
-        if (modeJ) {
-            modeValue = json_integer_value(modeJ);
-            params[MODE_PARAM].setValue((float)modeValue);
-        }
+
+   	 json_t* modeJ = json_object_get(rootJ, "modeValue");
+	    if (modeJ) {
+	        modeValue = json_integer_value(modeJ);
+	        params[MODE_PARAM].setValue((float)modeValue);
+    	}
     
-        json_t* clockSourceJ = json_object_get(rootJ, "clockSourceValue");
-        if (clockSourceJ) {
-            clockSourceValue = json_integer_value(clockSourceJ);
-            params[CLOCK_SOURCE_PARAM].setValue((float)clockSourceValue);
-        }
+    	json_t* clockSourceJ = json_object_get(rootJ, "clockSourceValue");
+    	if (clockSourceJ) {
+        	clockSourceValue = json_integer_value(clockSourceJ);
+        	params[CLOCK_SOURCE_PARAM].setValue((float)clockSourceValue);
+    	}
     
-        json_t* attackTimesJ = json_object_get(rootJ, "attackTimes");
-        if (attackTimesJ) {
-            for (int i = 0; i < 3; ++i) {
-                json_t* attackTimeJ = json_array_get(attackTimesJ, i);
-                if (attackTimeJ) {
-                    tracks[i].attackTime = json_real_value(attackTimeJ);
+    	json_t* attackTimesJ = json_object_get(rootJ, "attackTimes");
+    	if (attackTimesJ) {
+        	for (int i = 0; i < 3; ++i) {
+            	json_t* attackTimeJ = json_array_get(attackTimesJ, i);
+            	if (attackTimeJ) {
+                	tracks[i].attackTime = json_real_value(attackTimeJ);
+            		}
+        	}
+    	}
+    
+    	json_t* shiftsJ = json_object_get(rootJ, "shifts");
+    	if (shiftsJ) {
+        	for (int i = 0; i < 3; ++i) {
+            	json_t* shiftJ = json_array_get(shiftsJ, i);
+            	if (shiftJ) {
+                	tracks[i].shift = json_integer_value(shiftJ);
+            		}
+        	}
+            }
+
+        // 讀取 customPattern
+        json_t* customPatternJ = json_object_get(rootJ, "customPattern");
+        if (customPatternJ) {
+            customPattern.clear();
+            size_t arraySize = json_array_size(customPatternJ);
+            for (size_t i = 0; i < arraySize; i++) {
+                json_t* stepJ = json_array_get(customPatternJ, i);
+                if (stepJ) {
+                    customPattern.push_back(json_integer_value(stepJ));
                 }
             }
         }
-    
-        json_t* shiftsJ = json_object_get(rootJ, "shifts");
-        if (shiftsJ) {
-            for (int i = 0; i < 3; ++i) {
-                json_t* shiftJ = json_array_get(shiftsJ, i);
-                if (shiftJ) {
-                    tracks[i].shift = json_integer_value(shiftJ);
-                }
-            }
-        }
-    }
+	}
 
     void process(const ProcessArgs& args) override {
         float freqParam = params[FREQ_PARAM].getValue();
-        float freq = std::pow(2.0f, freqParam) * 1.0f;
+        if (freqParam != lastFreqParam) {
+            lastFreqParam = freqParam;
+            cachedFreq = std::pow(2.0f, freqParam) * 1.0f;
+        }
+        float freq = cachedFreq;
         
         float swingParam = params[SWING_PARAM].getValue();
         float swing = clamp(swingParam, 0.0f, 1.0f);
-        
-        static float resetPulseTimer = 0.0f;
 
-        if (params[MANUAL_RESET_PARAM].getValue() > 0.5f) {
-            onReset();
-            params[MANUAL_RESET_PARAM].setValue(0.0f);
-            resetPulseTimer = 0.1f;
-            outputs[RESET_OUTPUT].setVoltage(10.0f);
-        } else {
-            outputs[RESET_OUTPUT].setVoltage(0.0f);
+        float resetTrigger = inputs[RESET_INPUT].getVoltage();
+        if (resetTrigger >= 2.0f && prevResetTrigger < 2.0f) {
+            resetState(false);
         }
+        prevResetTrigger = resetTrigger;
 
-        if (resetPulseTimer > 0.0f) {
-            lights[MANUAL_RESET_LIGHT].setBrightness(1.0f);
-            resetPulseTimer -= args.sampleTime;
-        } else {
-            lights[MANUAL_RESET_LIGHT].setBrightness(0.0f);
-        }
-        
         float deltaPhase = freq * args.sampleTime;
         phase += deltaPhase;
-        internalClockTriggered = false;
-        
-        float phaseThreshold = 1.0f;
-        if (isSwingBeat && swing > 0.0f) {
-            float swingOffset = swing * 0.25f;
-            phaseThreshold = 1.0f + swingOffset;
+        if (phase >= 1.0f) {
+            phase -= 1.0f;
         }
-        
-        if (phase >= phaseThreshold) {
-            phase -= phaseThreshold;
+
+        // SwingLFO style: calculate second phase with swing offset
+        float phaseOffset = (180.0f - swing * 90.0f) * M_PI / 180.0f;
+        secondPhase = phase + (phaseOffset / (2.0f * M_PI));
+        while (secondPhase >= 1.0f)
+            secondPhase -= 1.0f;
+
+        // Generate swing pulse (shape=0 → pulseWidth=0.01, mix=0.5)
+        float pulseWidth = 0.01f;
+        float mainPulse = (phase < pulseWidth) ? 10.0f : 0.0f;
+        float secondPulse = (secondPhase < pulseWidth) ? 10.0f : 0.0f;
+        float mixedPulse = (mainPulse * 0.5f + secondPulse * 0.5f) * 2.0f;  // Mix 50%, double output to 0-10V
+
+        // Detect rising edge as clock trigger
+        internalClockTriggered = false;
+        if (mixedPulse > 0.0f && prevSwingPulse == 0.0f) {
             clockPulse.trigger(0.001f);
             internalClockTriggered = true;
-            globalClockSeconds = phaseThreshold / freq;
-            isSwingBeat = !isSwingBeat;
+            globalClockSeconds = 0.5f / freq;  // Approximate half period
         }
-        
+        prevSwingPulse = mixedPulse;
+
         float clockOutput = clockPulse.process(args.sampleTime) ? 10.0f : 0.0f;
         outputs[CLK_OUTPUT].setVoltage(clockOutput);
 
@@ -646,11 +703,17 @@ struct MADDY : Module {
             float fillPercentage = clamp(fillParam, 0.0f, 100.0f);
             track.fill = (int)std::round((fillPercentage / 100.0f) * track.length);
 
-            generateMADDYEuclideanRhythm(track.pattern, track.length, track.fill, track.shift);
+            // 只在參數改變（或重置清空）時重算，結果與每個取樣重算相同
+            if (track.pattern.empty() || track.length != track.patternLength || track.fill != track.patternFill || track.shift != track.patternShift) {
+                track.pattern = generateMADDYEuclideanRhythm(track.length, track.fill, track.shift);
+                track.patternLength = track.length;
+                track.patternFill = track.fill;
+                track.patternShift = track.shift;
+            }
 
             bool trackClockTrigger = track.processClockDivMult(internalClockTriggered, globalClockSeconds, args.sampleTime);
 
-            if (trackClockTrigger) {
+            if (trackClockTrigger && !track.pattern.empty()) {
                 track.stepTrack();
             }
             
@@ -674,35 +737,71 @@ struct MADDY : Module {
             generateMapping();
         }
         
-        clockSourceValue = (int)std::round(params[CLOCK_SOURCE_PARAM].getValue());
-
-        patternClockTriggered = false;
+        if (clockSourceTrigger.process(params[CLOCK_SOURCE_PARAM].getValue())) {
+            clockSourceValue = (clockSourceValue + 1) % 7;
+            params[CLOCK_SOURCE_PARAM].setValue((float)clockSourceValue);
+        }
+        
+        lights[CLOCK_SOURCE_LIGHT_RED].setBrightness(0.0f);
+        lights[CLOCK_SOURCE_LIGHT_GREEN].setBrightness(0.0f);
+        lights[CLOCK_SOURCE_LIGHT_BLUE].setBrightness(0.0f);
+        
         switch (clockSourceValue) {
             case 0:
-                patternClockTriggered = internalClockTriggered;
+                lights[CLOCK_SOURCE_LIGHT_RED].setBrightness(1.0f);
                 break;
             case 1:
-                patternClockTriggered = tracks[0].justTriggered;
-                tracks[0].justTriggered = false;
+                lights[CLOCK_SOURCE_LIGHT_GREEN].setBrightness(1.0f);
                 break;
             case 2:
-                patternClockTriggered = tracks[1].justTriggered;
-                tracks[1].justTriggered = false;
+                lights[CLOCK_SOURCE_LIGHT_BLUE].setBrightness(1.0f);
                 break;
             case 3:
-                patternClockTriggered = tracks[2].justTriggered;
-                tracks[2].justTriggered = false;
+                lights[CLOCK_SOURCE_LIGHT_RED].setBrightness(1.0f);
+                lights[CLOCK_SOURCE_LIGHT_GREEN].setBrightness(1.0f);
                 break;
             case 4:
-                patternClockTriggered = chain12.clockPulse.process(args.sampleTime) > 0.0f;
+                lights[CLOCK_SOURCE_LIGHT_RED].setBrightness(1.0f);
+                lights[CLOCK_SOURCE_LIGHT_BLUE].setBrightness(1.0f);
                 break;
             case 5:
-                patternClockTriggered = chain23.clockPulse.process(args.sampleTime) > 0.0f;
+                lights[CLOCK_SOURCE_LIGHT_GREEN].setBrightness(1.0f);
+                lights[CLOCK_SOURCE_LIGHT_BLUE].setBrightness(1.0f);
                 break;
             case 6:
-                patternClockTriggered = chain123.clockPulse.process(args.sampleTime) > 0.0f;
+                lights[CLOCK_SOURCE_LIGHT_RED].setBrightness(1.0f);
+                lights[CLOCK_SOURCE_LIGHT_GREEN].setBrightness(1.0f);
+                lights[CLOCK_SOURCE_LIGHT_BLUE].setBrightness(1.0f);
                 break;
         }
+        
+        patternClockTriggered = false;
+	switch (clockSourceValue) {
+	    case 0:
+	        patternClockTriggered = internalClockTriggered;
+	        break;
+	    case 1:
+	        patternClockTriggered = tracks[0].justTriggered;
+	        tracks[0].justTriggered = false;
+	        break;
+	    case 2:
+	        patternClockTriggered = tracks[1].justTriggered;
+	        tracks[1].justTriggered = false;
+	        break;
+	    case 3:
+	        patternClockTriggered = tracks[2].justTriggered;
+	        tracks[2].justTriggered = false;
+	        break;
+	    case 4:
+	        patternClockTriggered = chain12.clockPulse.process(args.sampleTime) > 0.0f;
+	        break;
+	    case 5:
+	        patternClockTriggered = chain23.clockPulse.process(args.sampleTime) > 0.0f;
+	        break;
+	    case 6:
+	        patternClockTriggered = chain123.clockPulse.process(args.sampleTime) > 0.0f;
+	        break;
+	}
         
         lights[MODE_LIGHT_RED].setBrightness(modeValue == 0 ? 1.0f : 0.0f);
         lights[MODE_LIGHT_GREEN].setBrightness(modeValue == 1 ? 1.0f : 0.0f);
@@ -725,16 +824,17 @@ struct MADDY : Module {
     }
 };
 
+namespace {
 struct ModeParamQuantity : ParamQuantity {
     std::string getDisplayValueString() override {
         MADDY* module = dynamic_cast<MADDY*>(this->module);
-        if (!module) return "Minimalism";
-        
+        if (!module) return "Custom";
+
         switch (module->modeValue) {
             case 0: return "Sequential";
-            case 1: return "Minimalism";
+            case 1: return "Custom";
             case 2: return "Jump";
-            default: return "Minimalism";
+            default: return "Custom";
         }
     }
     
@@ -764,6 +864,7 @@ struct ClockSourceParamQuantity : ParamQuantity {
         return "Clock Source";
     }
 };
+} // namespace
 
 struct MADDYWidget : ModuleWidget {
     MADDYWidget(MADDY* module) {
@@ -772,10 +873,7 @@ struct MADDYWidget : ModuleWidget {
         
         box.size = Vec(8 * RACK_GRID_WIDTH, RACK_GRID_HEIGHT);
         
-        addOutput(createOutputCentered<PJ301MPort>(Vec(60, 52), module, MADDY::RESET_OUTPUT));
-        
-        addChild(createLightCentered<MediumLight<RedLight>>(Vec(72, 50), module, MADDY::MANUAL_RESET_LIGHT));
-        addParam(createParamCentered<VCVButton>(Vec(72, 50), module, MADDY::MANUAL_RESET_PARAM));
+        addInput(createInputCentered<PJ301MPort>(Vec(60, 52), module, MADDY::RESET_INPUT));
 
         addParam(createParamCentered<RoundSmallBlackKnob>(Vec(98, 52), module, MADDY::FREQ_PARAM));
         
@@ -813,7 +911,8 @@ struct MADDYWidget : ModuleWidget {
         
         addOutput(createOutputCentered<PJ301MPort>(Vec(98, 274), module, MADDY::TRIG_OUTPUT));
         
-        addParam(createParamCentered<RoundSmallBlackKnob>(Vec(98, 308), module, MADDY::CLOCK_SOURCE_PARAM));
+        addChild(createLightCentered<MediumLight<RedGreenBlueLight>>(Vec(98, 308), module, MADDY::CLOCK_SOURCE_LIGHT_RED));
+        addParam(createParamCentered<VCVButton>(Vec(98, 308), module, MADDY::CLOCK_SOURCE_PARAM));
         
         addOutput(createOutputCentered<PJ301MPort>(Vec(24, 343), module, MADDY::TRACK1_OUTPUT));
         addOutput(createOutputCentered<PJ301MPort>(Vec(24, 368), module, MADDY::CHAIN_12_OUTPUT));
@@ -849,79 +948,75 @@ struct MADDYWidget : ModuleWidget {
         }
     }
 
-    void appendContextMenu(Menu* menu) override {
+   void appendContextMenu(Menu* menu) override {
         MADDY* module = getModule<MADDY>();
         if (!module) return;
 
         menu->addChild(new MenuSeparator);
-        menu->addChild(createMenuLabel("Pattern Mode"));
-        
-        menu->addChild(createCheckMenuItem("Sequential", "",
-            [=]() { return module->modeValue == 0; },
-            [=]() { 
-                module->modeValue = 0;
-                module->generateMapping();
-            }
-        ));
-        
-        menu->addChild(createCheckMenuItem("Minimalism", "",
-            [=]() { return module->modeValue == 1; },
-            [=]() { 
-                module->modeValue = 1;
-                module->generateMapping();
-            }
-        ));
-        
-        menu->addChild(createCheckMenuItem("Jump", "",
-            [=]() { return module->modeValue == 2; },
-            [=]() { 
-                module->modeValue = 2;
-                module->generateMapping();
-            }
-        ));
-        
-        menu->addChild(new MenuSeparator);
-        menu->addChild(createMenuLabel("Clock Source"));
-        
-        std::vector<std::string> clockSourceNames = {"LFO", "T1", "T2", "T3", "12", "23", "1213"};
-        
-        for (int i = 0; i < 7; ++i) {
-            menu->addChild(createCheckMenuItem(clockSourceNames[i], "",
-                [=]() { return module->clockSourceValue == i; },
-                [=]() { module->clockSourceValue = i; }
-            ));
-        }
-        
-        menu->addChild(new MenuSeparator);
         menu->addChild(createMenuLabel("Attack Time"));
-        
-        std::vector<std::pair<std::string, float>> attackTimeChoices = {
-            {"0.5ms", 0.0005f},
-            {"1ms", 0.001f},
-            {"3ms", 0.003f},
-            {"6ms (Default)", 0.006f},
-            {"10ms", 0.01f},
-            {"15ms", 0.015f},
-            {"20ms", 0.02f}
-        };
-        
-        for (const auto& choice : attackTimeChoices) {
-            menu->addChild(createMenuItem(choice.first, "",
-                [=]() { 
-                    for (int i = 0; i < 3; ++i) {
-                        module->tracks[i].attackTime = choice.second;
+
+        float currentAttackTime = module->tracks[0].attackTime;
+        std::string currentLabel = string::f("Current: %.3fms", currentAttackTime * 1000.0f);
+        menu->addChild(createMenuLabel(currentLabel));
+
+        struct AttackTimeSlider : ui::Slider {
+            struct AttackTimeQuantity : Quantity {
+                MADDY* module;
+                AttackTimeQuantity(MADDY* module) : module(module) {}
+            
+                void setValue(float value) override {
+                    if (module) {
+                        value = clamp(value, 0.0f, 1.0f);
+                        float attackTime = rescale(value, 0.0f, 1.0f, 0.0005f, 0.020f);
+                        for (int i = 0; i < 3; ++i) {
+                            module->tracks[i].attackTime = attackTime;
+                        }
                     }
                 }
-            ));
-        }
+            
+                float getValue() override {
+                    if (module) {
+                        return rescale(module->tracks[0].attackTime, 0.0005f, 0.020f, 0.0f, 1.0f);
+                    }
+                    return 0.3f;
+                }
+            
+                float getMinValue() override { return 0.0f; }
+                float getMaxValue() override { return 1.0f; }            
+                float getDefaultValue() override { return 0.275f; }
+                std::string getLabel() override { return "Attack Time"; }
+                std::string getUnit() override { return " ms"; }
+                std::string getDisplayValueString() override {
+                    if (module) {
+                        return string::f("%.2f", module->tracks[0].attackTime * 1000.0f);
+                    }
+                    return "6.00";
+                }
+            };
         
-        menu->addChild(new MenuSeparator);
+            AttackTimeSlider(MADDY* module) {
+                box.size.x = 200.0f;
+                quantity = new AttackTimeQuantity(module);
+            }
+        
+            ~AttackTimeSlider() {
+                delete quantity;
+            }
+        };
+
+        AttackTimeSlider* slider = new AttackTimeSlider(module);
+        
+        menu->addChild(slider);
+
+        // Shift 控制 - 修改為固定選單方式
+        menu->addChild(new MenuSeparator);	
         menu->addChild(createMenuLabel("Shift Settings"));
 
         for (int trackId = 0; trackId < 3; trackId++) {
             std::string trackLabel = string::f("Track %d Shift", trackId + 1);
             menu->addChild(createMenuLabel(trackLabel));
             
+            // 為每個軌道建立子選單
             struct TrackShiftMenu : MenuItem {
                 MADDY* module;
                 int trackIndex;
@@ -964,6 +1059,38 @@ struct MADDYWidget : ModuleWidget {
             
             menu->addChild(new TrackShiftMenu(module, trackId));
         }
+
+        // Custom Pattern
+        menu->addChild(new MenuSeparator);
+        menu->addChild(createMenuLabel("Custom Pattern (for Custom mode)"));
+
+        // Show current pattern
+        if (!module->customPattern.empty()) {
+            std::string currentPattern = "Current: ";
+            for (int step : module->customPattern) {
+                currentPattern += std::to_string(step + 1);
+            }
+            menu->addChild(createMenuLabel(currentPattern));
+        }
+
+
+        // Reset Custom button
+        struct ResetCustomItem : ui::MenuItem {
+            MADDY* module;
+
+            ResetCustomItem(MADDY* module) : module(module) {
+                text = "Reset to Default";
+            }
+
+            void onAction(const event::Action& e) override {
+                if (module) {
+                    module->customPattern = {0,1,2,0,1,2,3,4,3,4,0,1,2,0,1,2,3,4,3,4,1,3,2,4,0,2,1,3,0,4,2,1};
+                    module->generateMapping();
+                }
+            }
+        };
+        menu->addChild(new ResetCustomItem(module));
+
     }
 }; 
 

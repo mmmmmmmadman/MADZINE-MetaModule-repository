@@ -1,6 +1,7 @@
 #include "plugin.hpp"
 
 struct QQ : Module {
+
     enum ParamIds {
         TRACK1_DECAY_TIME_PARAM,
         TRACK1_SHAPE_PARAM,
@@ -41,6 +42,8 @@ struct QQ : Module {
         dsp::PulseGenerator trigPulse;
         float phase = 0.f;
         bool gateState = false;
+        float attackTime = 0.001f;  // Default 1ms attack time
+        float lastEnvOutput = 0.f;  // For retrigger mode
     };
 
     struct ScopePoint {
@@ -48,8 +51,10 @@ struct QQ : Module {
     };
 
     TrackState tracks[3];
-    
-    static constexpr float ATTACK_TIME = 0.001f;
+
+
+    bool retriggerEnabled = false;  // Retrigger option
+    int shapeMode[3] = {0, 0, 0}; // 0 = S-Drum, 1 = Extreme Curve
     static constexpr int SCOPE_BUFFER_SIZE = 128;
     
     ScopePoint scopeBuffer[3][SCOPE_BUFFER_SIZE];
@@ -66,11 +71,13 @@ struct QQ : Module {
         configParam(TRACK3_DECAY_TIME_PARAM, 0.01f, 2.f, 1.f, "Track 3 Decay Time", "s");
         configParam(TRACK3_SHAPE_PARAM, 0.f, 0.99f, 0.5f, "Track 3 Shape");
         
+        // Scope time parameter (same as VCV Scope)
         const float maxTime = -std::log2(5e1f);
         const float minTime = -std::log2(5e-3f);
         const float defaultTime = -std::log2(5e-1f);
         configParam(SCOPE_TIME_PARAM, maxTime, minTime, defaultTime, "Time", " ms/screen", 1 / 2.f, 1000);
         
+        // Track 1 Decay CV Attenuator (unipolar 0-1)
         configParam(TRACK1_DECAY_CV_ATTEN_PARAM, 0.f, 1.f, 0.5f, "Track 1 Decay CV Amount", "%", 0.f, 100.f);
         configParam(TRACK2_DECAY_CV_ATTEN_PARAM, 0.f, 1.f, 0.5f, "Track 2 Decay CV Amount", "%", 0.f, 100.f);
         configParam(TRACK3_DECAY_CV_ATTEN_PARAM, 0.f, 1.f, 0.5f, "Track 3 Decay CV Amount", "%", 0.f, 100.f);
@@ -89,6 +96,60 @@ struct QQ : Module {
         configLight(TRACK1_TRIG_LIGHT, "Track 1 Trigger");
         configLight(TRACK2_TRIG_LIGHT, "Track 2 Trigger");
         configLight(TRACK3_TRIG_LIGHT, "Track 3 Trigger");
+    }
+
+    json_t* dataToJson() override {
+        json_t* rootJ = json_object();
+
+        // Save attack times for each track
+        json_t* attackTimesJ = json_array();
+        for (int i = 0; i < 3; i++) {
+            json_array_append_new(attackTimesJ, json_real(tracks[i].attackTime));
+        }
+        json_object_set_new(rootJ, "attackTimes", attackTimesJ);
+
+        // Save retrigger option
+        json_object_set_new(rootJ, "retriggerEnabled", json_boolean(retriggerEnabled));
+
+        // Save shape modes
+        json_t* shapeModesJ = json_array();
+        for (int i = 0; i < 3; i++) {
+            json_array_append_new(shapeModesJ, json_integer(shapeMode[i]));
+        }
+        json_object_set_new(rootJ, "shapeModes", shapeModesJ);
+
+        return rootJ;
+    }
+
+    void dataFromJson(json_t* rootJ) override {
+
+        // Load attack times for each track
+        json_t* attackTimesJ = json_object_get(rootJ, "attackTimes");
+        if (attackTimesJ) {
+            for (int i = 0; i < 3; i++) {
+                json_t* attackTimeJ = json_array_get(attackTimesJ, i);
+                if (attackTimeJ) {
+                    tracks[i].attackTime = json_real_value(attackTimeJ);
+                }
+            }
+        }
+
+        // Load retrigger option
+        json_t* retriggerJ = json_object_get(rootJ, "retriggerEnabled");
+        if (retriggerJ) {
+            retriggerEnabled = json_boolean_value(retriggerJ);
+        }
+
+        // Load shape modes
+        json_t* shapeModesJ = json_object_get(rootJ, "shapeModes");
+        if (shapeModesJ) {
+            for (int i = 0; i < 3; i++) {
+                json_t* shapeModeJ = json_array_get(shapeModesJ, i);
+                if (shapeModeJ) {
+                    shapeMode[i] = json_integer_value(shapeModeJ);
+                }
+            }
+        }
     }
 
     float smoothDecayEnvelope(float t, float totalTime, float shapeParam) {
@@ -112,70 +173,110 @@ struct QQ : Module {
         return 1.f - curveResult;
     }
 
+    float extremeCurveDecay(float t, float totalTime, float shapeParam) {
+        if (t >= totalTime) return 0.f;
+        float normalizedT = t / totalTime;
+
+        // AD Generator 的 applyCurve 邏輯
+        // shapeParam 範圍 0~0.99，映射到 curvature -0.99~0.99
+        float curvature = -0.99f + shapeParam * (0.99f - (-0.99f));
+
+        float abs_x = std::abs(normalizedT);
+        float denominator = curvature - 2.0f * curvature * abs_x + 1.0f;
+        if (std::abs(denominator) < 1e-6f) {
+            return 1.f - normalizedT;
+        }
+        float curveResult = (normalizedT - curvature * normalizedT) / denominator;
+        return 1.f - curveResult;
+    }
+
     void process(const ProcessArgs& args) override {
         for (int i = 0; i < 3; i++) {
             bool triggered = tracks[i].trigTrigger.process(inputs[TRACK1_TRIG_INPUT + i].getVoltage(), 0.1f, 2.f);
-            
+
             if (triggered) {
+                // Always restart phase on trigger
                 tracks[i].phase = 0.f;
                 tracks[i].gateState = true;
                 tracks[i].trigPulse.trigger(0.03f);
             }
-            
+
             lights[TRACK1_TRIG_LIGHT + i].setBrightness(tracks[i].trigPulse.process(args.sampleTime) ? 1.f : 0.f);
-            
+
             float decayTime, shapeParam;
             if (i == 0) {
                 decayTime = params[TRACK1_DECAY_TIME_PARAM].getValue();
+                // Apply CV modulation to Track 1 decay time with attenuator
                 if (inputs[TRACK1_DECAY_CV_INPUT].isConnected()) {
                     float cv = inputs[TRACK1_DECAY_CV_INPUT].getVoltage();
                     float attenuation = params[TRACK1_DECAY_CV_ATTEN_PARAM].getValue();
-                    decayTime += cv / 10.f * 2.f * attenuation;
+                    decayTime += cv / 10.f * 2.f * attenuation; // CV range with attenuator
                     decayTime = clamp(decayTime, 0.01f, 2.f);
                 }
                 shapeParam = params[TRACK1_SHAPE_PARAM].getValue();
             } else if (i == 1) {
                 decayTime = params[TRACK2_DECAY_TIME_PARAM].getValue();
+                // Apply CV modulation to Track 2 decay time with attenuator
                 if (inputs[TRACK2_DECAY_CV_INPUT].isConnected()) {
                     float cv = inputs[TRACK2_DECAY_CV_INPUT].getVoltage();
                     float attenuation = params[TRACK2_DECAY_CV_ATTEN_PARAM].getValue();
-                    decayTime += cv / 10.f * 2.f * attenuation;
+                    decayTime += cv / 10.f * 2.f * attenuation; // CV range with attenuator
                     decayTime = clamp(decayTime, 0.01f, 2.f);
                 }
                 shapeParam = params[TRACK2_SHAPE_PARAM].getValue();
             } else {
                 decayTime = params[TRACK3_DECAY_TIME_PARAM].getValue();
+                // Apply CV modulation to Track 3 decay time with attenuator
                 if (inputs[TRACK3_DECAY_CV_INPUT].isConnected()) {
                     float cv = inputs[TRACK3_DECAY_CV_INPUT].getVoltage();
                     float attenuation = params[TRACK3_DECAY_CV_ATTEN_PARAM].getValue();
-                    decayTime += cv / 10.f * 2.f * attenuation;
+                    decayTime += cv / 10.f * 2.f * attenuation; // CV range with attenuator
                     decayTime = clamp(decayTime, 0.01f, 2.f);
                 }
                 shapeParam = params[TRACK3_SHAPE_PARAM].getValue();
             }
-            
+
             float envOutput = 0.f;
-            
+
             if (tracks[i].gateState) {
-                if (tracks[i].phase < ATTACK_TIME) {
-                    envOutput = tracks[i].phase / ATTACK_TIME;
+                float attackTime = tracks[i].attackTime;  // Use per-track attack time
+
+                if (tracks[i].phase < attackTime) {
+                    // Attack phase
+                    if (retriggerEnabled && tracks[i].lastEnvOutput > 0.f) {
+                        // Retrigger mode: blend from last envelope output to 1.0
+                        float attackProgress = tracks[i].phase / attackTime;
+                        envOutput = tracks[i].lastEnvOutput + (1.f - tracks[i].lastEnvOutput) * attackProgress;
+                    } else {
+                        // Normal mode: attack from 0 to 1.0
+                        envOutput = tracks[i].phase / attackTime;
+                    }
                 } else {
-                    float decayPhase = tracks[i].phase - ATTACK_TIME;
-                    
+                    // Decay phase
+                    float decayPhase = tracks[i].phase - attackTime;
+
                     if (decayPhase >= decayTime) {
                         tracks[i].gateState = false;
                         envOutput = 0.f;
                     } else {
-                        envOutput = smoothDecayEnvelope(decayPhase, decayTime, shapeParam);
+                        if (shapeMode[i] == 0) {
+                            envOutput = smoothDecayEnvelope(decayPhase, decayTime, shapeParam);
+                        } else {
+                            envOutput = extremeCurveDecay(decayPhase, decayTime, shapeParam);
+                        }
                     }
                 }
-                
+
                 tracks[i].phase += args.sampleTime;
             }
-            
+
+            // Store last envelope output for retrigger
+            tracks[i].lastEnvOutput = envOutput;
+
             outputs[TRACK1_ENV_OUTPUT + i].setVoltage(envOutput * 10.f);
         }
         
+        // Update scope buffer
         float deltaTime = dsp::exp2_taylor5(-params[SCOPE_TIME_PARAM].getValue()) / SCOPE_BUFFER_SIZE;
         int frameCount = (int)std::ceil(deltaTime * args.sampleRate);
         if (++scopeFrameIndex >= frameCount) {
@@ -349,6 +450,112 @@ struct QQWidget : ModuleWidget {
         addOutput(createOutputCentered<PJ301MPort>(Vec(45, 343), module, QQ::TRACK1_ENV_OUTPUT));
         addOutput(createOutputCentered<PJ301MPort>(Vec(15, 368), module, QQ::TRACK2_ENV_OUTPUT));
         addOutput(createOutputCentered<PJ301MPort>(Vec(45, 368), module, QQ::TRACK3_ENV_OUTPUT));
+    }
+
+    void appendContextMenu(ui::Menu* menu) override {
+        QQ* module = dynamic_cast<QQ*>(this->module);
+        if (!module) return;
+
+        menu->addChild(new MenuSeparator);
+        menu->addChild(createMenuLabel("Attack Time"));
+
+        // Attack Time Slider for Track 1
+        struct AttackTimeSlider1 : ui::Slider {
+            struct AttackTimeQuantity : Quantity {
+                QQ* module;
+                int trackIndex;
+                AttackTimeQuantity(QQ* module, int trackIndex) : module(module), trackIndex(trackIndex) {}
+
+                void setValue(float value) override {
+                    if (module) {
+                        value = clamp(value, 0.0f, 1.0f);
+                        float attackTime = rescale(value, 0.0f, 1.0f, 0.0005f, 0.020f);
+                        module->tracks[trackIndex].attackTime = attackTime;
+                    }
+                }
+
+                float getValue() override {
+                    if (module) {
+                        return rescale(module->tracks[trackIndex].attackTime, 0.0005f, 0.020f, 0.0f, 1.0f);
+                    }
+                    return 0.1f;
+                }
+
+                float getDefaultValue() override { return rescale(0.001f, 0.0005f, 0.020f, 0.0f, 1.0f); }
+                float getMinValue() override { return 0.0f; }
+                float getMaxValue() override { return 1.0f; }
+                std::string getLabel() override { return "Track " + std::to_string(trackIndex + 1) + " Attack"; }
+                std::string getUnit() override { return " ms"; }
+                std::string getDisplayValueString() override {
+                    if (module) {
+                        return string::f("%.2f", module->tracks[trackIndex].attackTime * 1000.0f);
+                    }
+                    return "1.00";
+                }
+            };
+
+            AttackTimeSlider1(QQ* module, int trackIndex) {
+                box.size.x = 140.0f;
+                quantity = new AttackTimeQuantity(module, trackIndex);
+            }
+
+            ~AttackTimeSlider1() {
+                delete quantity;
+            }
+        };
+
+        // Track 1
+        menu->addChild(createMenuLabel("Track 1"));
+        AttackTimeSlider1* slider1 = new AttackTimeSlider1(module, 0);
+        menu->addChild(slider1);
+
+        // Track 2
+        menu->addChild(createMenuLabel("Track 2"));
+        AttackTimeSlider1* slider2 = new AttackTimeSlider1(module, 1);
+        menu->addChild(slider2);
+
+        // Track 3
+        menu->addChild(createMenuLabel("Track 3"));
+        AttackTimeSlider1* slider3 = new AttackTimeSlider1(module, 2);
+        menu->addChild(slider3);
+
+        // Shape mode selection
+        menu->addChild(new MenuSeparator);
+        menu->addChild(createMenuLabel("Shape"));
+
+        for (int i = 0; i < 3; i++) {
+            const int trackIdx = i;
+            menu->addChild(createSubmenuItem(string::f("Track %d", i + 1),
+                module->shapeMode[i] == 0 ? "S-Drum" : "Extreme Curve",
+                [=](ui::Menu* subMenu) {
+                    subMenu->addChild(createCheckMenuItem("S-Drum", "",
+                        [=]() { return module->shapeMode[trackIdx] == 0; },
+                        [=]() { module->shapeMode[trackIdx] = 0; }
+                    ));
+                    subMenu->addChild(createCheckMenuItem("Extreme Curve", "",
+                        [=]() { return module->shapeMode[trackIdx] == 1; },
+                        [=]() { module->shapeMode[trackIdx] = 1; }
+                    ));
+                }
+            ));
+        }
+
+        // Retrigger option
+        menu->addChild(new MenuSeparator);
+        struct RetriggerItem : ui::MenuItem {
+            QQ* module;
+            void onAction(const event::Action& e) override {
+                if (module) {
+                    module->retriggerEnabled = !module->retriggerEnabled;
+                }
+            }
+        };
+        RetriggerItem* retriggerItem = new RetriggerItem;
+        retriggerItem->text = "Retrigger";
+        retriggerItem->rightText = CHECKMARK(module->retriggerEnabled);
+        retriggerItem->module = module;
+        menu->addChild(retriggerItem);
+
     }
 };
 

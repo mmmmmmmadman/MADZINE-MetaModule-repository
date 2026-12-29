@@ -5,7 +5,6 @@
  * Ported from VCV Rack version
  * - Removed custom widgets (DrummmmmmerTextLabel, WDDynamicRoleTitle, DrummmmmmerWhitePanel, StyleDisplay)
  * - Removed panelTheme/panelContrast
- * - Removed WDStyleParamQuantity
  * - Uses standard knobs (RoundBlackKnob, RoundSmallBlackKnob)
  * - Uses PNG panel via createPanel
  */
@@ -35,7 +34,8 @@ public:
         voices[voice].setMode(mode);
         voices[voice].setFreq(freq);
         voices[voice].setDecay(decay);
-        // sweep/bend not supported on MetaModule MinimalVoice
+        voices[voice].setSweep(sweep);
+        voices[voice].setBend(bend);
     }
 
     void triggerVoice(int voice, float velocity = 1.0f) {
@@ -184,6 +184,18 @@ static const char* WD_STYLE_NAMES[10] = {
     "Gamelan", "Jazz", "Electronic", "Breakbeat", "Techno"
 };
 
+namespace {
+struct WDStyleParamQuantity : ParamQuantity {
+    std::string getDisplayValueString() override {
+        int index = static_cast<int>(getValue());
+        if (index >= 0 && index < 10) {
+            return WD_STYLE_NAMES[index];
+        }
+        return ParamQuantity::getDisplayValueString();
+    }
+};
+} // namespace
+
 struct Drummmmmmer : Module {
     enum ParamId {
         STYLE_PARAM,
@@ -259,7 +271,7 @@ struct Drummmmmmer : Module {
         config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
 
         // Global parameters
-        configParam(STYLE_PARAM, 0.f, 9.f, 0.f, "Style");
+        configParam<WDStyleParamQuantity>(STYLE_PARAM, 0.f, 9.f, 0.f, "Style");
         getParamQuantity(STYLE_PARAM)->snapEnabled = true;
         configParam(SPREAD_PARAM, 0.f, 1.f, 0.5f, "Stereo Spread", "%", 0.f, 100.f);
         configParam(VOICE_PARAM, 0.f, 1.f, 0.f, "Voice Variation", "%", 0.f, 100.f);

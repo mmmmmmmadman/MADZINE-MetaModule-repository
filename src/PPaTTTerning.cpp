@@ -1,5 +1,29 @@
 #include "plugin.hpp"
 
+// 固定容量容器：MetaModule 的 process() 不可配置記憶體，介面與 VCV 版使用的 std::vector 相同
+namespace {
+template <typename T, int CAP>
+struct FixedVec {
+    T data[CAP] = {};
+    int count = 0;
+
+    FixedVec() {}
+    FixedVec(int n, T value) { for (int i = 0; i < n && i < CAP; i++) push_back(value); }
+    FixedVec(std::initializer_list<T> list) { for (T v : list) push_back(v); }
+
+    void push_back(T value) { if (count < CAP) data[count++] = value; }
+    void clear() { count = 0; }
+    int size() const { return count; }
+    bool empty() const { return count == 0; }
+    T& operator[](int i) { return data[i]; }
+    const T& operator[](int i) const { return data[i]; }
+    T* begin() { return data; }
+    T* end() { return data + count; }
+    const T* begin() const { return data; }
+    const T* end() const { return data + count; }
+};
+} // namespace
+
 struct DensityParamQuantity : ParamQuantity {
     std::string getDisplayValueString() override {
         float value = getValue();
@@ -54,6 +78,9 @@ struct PPaTTTerning : Module {
     int currentStep = 0, sequenceLength = 16, stepToKnobMapping[64];
     float previousVoltage = -999.0f;
     int styleMode = 1;
+
+    // Custom pattern support（序列最長 48 步，64 格足夠）
+    FixedVec<int, 64> customPattern = {0,1,2,0,1,2,3,4,3,4,0,1,2,0,1,2,3,4,3,4,1,3,2,4,0,2,1,3,0,4,2,1};
     
     float lastDensity = -1.0f;
     float lastChaos = -1.0f;
@@ -123,6 +150,13 @@ struct PPaTTTerning : Module {
         json_t* rootJ = json_object();
         json_object_set_new(rootJ, "track2Delay", json_integer(track2Delay));
         json_object_set_new(rootJ, "styleMode", json_integer(styleMode));
+
+        // Save custom pattern
+        json_t* customPatternJ = json_array();
+        for (int step : customPattern) {
+            json_array_append_new(customPatternJ, json_integer(step));
+        }
+        json_object_set_new(rootJ, "customPattern", customPatternJ);
         return rootJ;
     }
 
@@ -137,6 +171,19 @@ struct PPaTTTerning : Module {
             styleMode = clamp((int)json_integer_value(styleJ), 0, 2);
         }
         
+        // Load custom pattern
+        json_t* customPatternJ = json_object_get(rootJ, "customPattern");
+        if (customPatternJ) {
+            customPattern.clear();
+            size_t arraySize = json_array_size(customPatternJ);
+            for (size_t i = 0; i < arraySize; i++) {
+                json_t* stepJ = json_array_get(customPatternJ, i);
+                if (stepJ) {
+                    customPattern.push_back(json_integer_value(stepJ));
+                }
+            }
+        }
+
         mappingNeedsUpdate = true;
     }
 
@@ -152,17 +199,10 @@ struct PPaTTTerning : Module {
         } else if (density < 0.6f) {
             sequenceLength = 20 + (int)((density - 0.4f) * 40);
         } else {
-            sequenceLength = 28 + (int)((density - 0.6f) * 50);
+            sequenceLength = 28 + (int)((density - 0.2f) * 60);
         }
         sequenceLength = clamp(sequenceLength, 8, 48);
-        
-        if (chaos > 0.0f) {
-            float chaosRange = chaos * sequenceLength * 0.5f;
-            float randomOffset = (random::uniform() - 0.5f) * 2.0f * chaosRange;
-            sequenceLength += (int)randomOffset;
-            sequenceLength = clamp(sequenceLength, 4, 64);
-        }
-        
+
         int primaryKnobs = (density < 0.2f) ? 2 : (density < 0.4f) ? 3 : (density < 0.6f) ? 4 : 5;
         
         for (int i = 0; i < 64; i++) stepToKnobMapping[i] = 0;
@@ -173,10 +213,17 @@ struct PPaTTTerning : Module {
                     stepToKnobMapping[i] = i % primaryKnobs;
                 }
                 break;
-            case 1: {
-                int minimalistPattern[32] = {0,1,2,0,1,2,3,4,3,4,0,1,2,0,1,2,3,4,3,4,1,3,2,4,0,2,1,3,0,4,2,1};
-                for (int i = 0; i < sequenceLength; i++) {
-                    stepToKnobMapping[i] = minimalistPattern[i % 32] % primaryKnobs;
+            case 1: { // Custom - use customPattern
+                int patternLen = customPattern.size();
+                if (patternLen == 0) {
+                    for (int i = 0; i < sequenceLength; i++) {
+                        stepToKnobMapping[i] = i % primaryKnobs;
+                    }
+                } else {
+                    for (int i = 0; i < sequenceLength; i++) {
+                        int val = customPattern[i % patternLen];
+                        stepToKnobMapping[i] = clamp(val % primaryKnobs, 0, primaryKnobs - 1);
+                    }
                 }
                 break;
             }
@@ -204,11 +251,16 @@ struct PPaTTTerning : Module {
             }
         }
         
-        if (chaos > 0.3f) {
-            int chaosSteps = (int)(chaos * sequenceLength * 0.3f);
+        if (chaos > 0.0f) {
+            int chaosSteps = (int)(chaos * sequenceLength * 0.5f);
             for (int i = 0; i < chaosSteps; i++) {
                 int randomStep = random::u32() % sequenceLength;
-                stepToKnobMapping[randomStep] = random::u32() % 5;
+                if (chaos > 0.5f && primaryKnobs < 5) {
+                    // Select knobs outside the density range
+                    stepToKnobMapping[randomStep] = primaryKnobs + (random::u32() % (5 - primaryKnobs));
+                } else {
+                    stepToKnobMapping[randomStep] = random::u32() % 5;
+                }
             }
         }
     }
@@ -267,10 +319,6 @@ struct PPaTTTerning : Module {
             if (newVoltage != previousVoltage) gateOutPulse.trigger(0.01f);
             previousVoltage = newVoltage;
             
-            int delay1Index = (historyIndex - track2Delay + 1 + MAX_DELAY) % MAX_DELAY;
-            int delay2Index = (historyIndex - track2Delay + MAX_DELAY) % MAX_DELAY;
-            if (track2Delay > 0 && cvHistory[delay1Index] != cvHistory[delay2Index]) gate2OutPulse.trigger(0.01f);
-            
             historyIndex = (historyIndex + 1) % MAX_DELAY;
         }
         
@@ -319,13 +367,13 @@ struct PPaTTTerning : Module {
 struct StyleParamQuantity : ParamQuantity {
     std::string getDisplayValueString() override {
         PPaTTTerning* module = dynamic_cast<PPaTTTerning*>(this->module);
-        if (!module) return "Minimalism";
+        if (!module) return "Custom";
         
         switch (module->styleMode) {
             case 0: return "Sequential";
-            case 1: return "Minimalism";
+            case 1: return "Custom";
             case 2: return "Jump";
-            default: return "Minimalism";
+            default: return "Custom";
         }
     }
     
@@ -397,15 +445,15 @@ struct PPaTTTerningWidget : ModuleWidget {
             [=]() { return module->styleMode == 0; },
             [=]() { 
                 module->styleMode = 0;
-                module->generateMapping();
+                module->mappingNeedsUpdate = true;
             }
         ));
         
-        menu->addChild(createCheckMenuItem("Minimalism", "",
+        menu->addChild(createCheckMenuItem("Custom", "",
             [=]() { return module->styleMode == 1; },
             [=]() { 
                 module->styleMode = 1;
-                module->generateMapping();
+                module->mappingNeedsUpdate = true;
             }
         ));
         
@@ -413,10 +461,24 @@ struct PPaTTTerningWidget : ModuleWidget {
             [=]() { return module->styleMode == 2; },
             [=]() { 
                 module->styleMode = 2;
-                module->generateMapping();
+                module->mappingNeedsUpdate = true;
             }
         ));
         
+        menu->addChild(new MenuSeparator);
+        menu->addChild(createMenuLabel("Custom Pattern (for Custom mode)"));
+        if (!module->customPattern.empty()) {
+            std::string currentPattern = "Current: ";
+            for (int step : module->customPattern) {
+                currentPattern += std::to_string(step + 1);
+            }
+            menu->addChild(createMenuLabel(currentPattern));
+        }
+        menu->addChild(createMenuItem("Reset to Default", "", [=]() {
+            module->customPattern = {0,1,2,0,1,2,3,4,3,4,0,1,2,0,1,2,3,4,3,4,1,3,2,4,0,2,1,3,0,4,2,1};
+            module->mappingNeedsUpdate = true;
+        }));
+
         menu->addChild(new MenuSeparator);
         menu->addChild(createMenuLabel("Delay Settings"));
         

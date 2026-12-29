@@ -31,7 +31,6 @@ void init(Plugin* p) {
     p->addModel(modelRunshow);
     p->addModel(modelDECAPyramid);
     p->addModel(modelKEN);
-    p->addModel(modelLaunchpad);
     p->addModel(modelPyramid);
     p->addModel(modelSongMode);
     p->addModel(modelUniversalRhythm);
@@ -44,4 +43,6 @@ void init(Plugin* p) {
     p->addModel(modelOvomorph);
     p->addModel(modelRunner);
     p->addModel(modelUniRhythm);
+    p->addModel(modelMADREPEATER);
+    p->addModel(modelF);
 }

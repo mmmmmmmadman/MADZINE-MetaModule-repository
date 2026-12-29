@@ -287,7 +287,6 @@ struct EnvVCA6 : Module {
     dsp::PulseGenerator endOfCyclePulses[6]; // Generate end-of-cycle triggers
     dsp::PulseGenerator startOfCyclePulses[6]; // Generate start-of-cycle triggers
     bool lastGateHigh[6] = {false}; // Track gate input state for start trigger
-    int gateMode = 0; // 0 = full cycle, 1 = end trigger, 2 = start+end
 
     EnvVCA6() {
         config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
@@ -334,14 +333,14 @@ struct EnvVCA6 : Module {
 
     json_t* dataToJson() override {
         json_t* rootJ = json_object();
-        json_object_set_new(rootJ, "gateMode", json_integer(gateMode));
+        json_object_set_new(rootJ, "gateMode", json_integer((int)params[GATE_MODE_PARAM].getValue()));
         return rootJ;
     }
 
     void dataFromJson(json_t* rootJ) override {
         json_t* gateModeJ = json_object_get(rootJ, "gateMode");
         if (gateModeJ) {
-            gateMode = json_integer_value(gateModeJ);
+            params[GATE_MODE_PARAM].setValue(clamp((float)json_integer_value(gateModeJ), 0.f, 2.f));
         }
     }
 
@@ -396,6 +395,7 @@ struct EnvVCA6 : Module {
             // Gate output logic (three modes)
             float gateOutputVoltage = 0.f;
 
+            int gateMode = (int)params[GATE_MODE_PARAM].getValue(); // 0 = full cycle, 1 = end trigger, 2 = start+end
             if (gateMode == 0) {
                 // Mode 0: Full cycle gate (gate high during entire envelope)
                 if (combinedGate > 1.f) {
@@ -508,8 +508,8 @@ struct EnvVCA6Widget : ModuleWidget {
 
             // Buttons - VCV uses box.pos (top-left), MetaModule uses centered
             addParam(createParamCentered<VCVButton>(Vec(75, y + 20), module, EnvVCA6::CH1_GATE_TRIG_PARAM + i * 6));
-            addParam(createParamCentered<VCVButton>(Vec(95, y + 20), module, EnvVCA6::CH1_ENV_MODE_PARAM + i * 6));
-            addParam(createParamCentered<VCVButton>(Vec(115, y + 20), module, EnvVCA6::CH1_SUM_LATCH_PARAM + i * 6));
+            addParam(createParamCentered<VCVLatch>(Vec(95, y + 20), module, EnvVCA6::CH1_ENV_MODE_PARAM + i * 6));
+            addParam(createParamCentered<VCVLatch>(Vec(115, y + 20), module, EnvVCA6::CH1_SUM_LATCH_PARAM + i * 6));
 
             // VCA activity light - matching VCV position
             addChild(createLightCentered<MediumLight<GreenLight>>(Vec(135, y + 20), module, EnvVCA6::CH1_VCA_LIGHT + i));
@@ -540,11 +540,11 @@ struct EnvVCA6Widget : ModuleWidget {
             int mode;
 
             void onAction(const event::Action& e) override {
-                module->gateMode = mode;
+                module->params[EnvVCA6::GATE_MODE_PARAM].setValue((float)mode);
             }
 
             void step() override {
-                rightText = (module->gateMode == mode) ? "✓" : "";
+                rightText = ((int)module->params[EnvVCA6::GATE_MODE_PARAM].getValue() == mode) ? "✓" : "";
                 MenuItem::step();
             }
         };
